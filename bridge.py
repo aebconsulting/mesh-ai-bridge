@@ -1,5 +1,25 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v18 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v20 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v20: the ping/test radio-check reply is TERSE and pure-ASCII -- 48 B worst case,
+down from 81 B. Packet size correlates strongly with delivery failure on this mesh
+(measured 2026-07-24: relayed messages averaged 22.8 B, failed ones 68.5 B) and these
+auto-acks were the largest packets the bridge emits. Format is
+'<word> ok, <n> hops, <snr> dB, "@ai" up, <n> online'. What was CUT: the prose
+("heard you direct", "bridge + ...") and the multi-byte "--"/"-" separators.
+
+SNR IS REQUIRED AND MUST NOT BE REMOVED -- explicit operator requirement
+(2026-07-25). It is the most useful number in a radio check: "0 hops" says the
+packet arrived direct but not whether the link is a comfortable +8 dB or scraping
+the -15 dB decode floor. It is emitted ONLY at hops == 0, because rxSnr on a
+relayed packet is this radio's link to the LAST RELAY, not the sender's signal.
+Pinned by test_ping_direct_with_snr. See radio_check_reply().
+
+v19: ask_llm() can talk Ollama's NATIVE /api/chat (LLM_API=ollama) instead of the
+OpenAI-compat /v1/chat/completions. Native mode honors `think` and `options.num_ctx`
+-- the /v1 path silently drops both -- so a thinking model (Qwen3.6-35B) can be forced
+think:false for the latency-bound mesh path, with num_ctx pinned. Default LLM_API=openai
+keeps v18 behavior (rollback = leave it unset). See ask_llm() + LLM_API/LLM_THINK/LLM_NUM_CTX.
 
 v18: the radio-check pong's online count prefers MeshMonitor's view. The bridge's
 own nodedb sits BEHIND MeshMonitor's virtual-node feed, which only re-forwards
@@ -101,6 +121,15 @@ COOLDOWN = int(os.environ.get("NODE_COOLDOWN_S", "30"))
 PER_MIN = int(os.environ.get("GLOBAL_PER_MIN", "6"))
 MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "600"))
 TIMEOUT = int(os.environ.get("LLM_TIMEOUT_S", "120"))
+# LLM_API selects the request shape ask_llm() uses:
+#   "openai" (default, back-compat with v18) -> POST {LLM_BASE}/chat/completions.
+#   "ollama"                                 -> POST {LLM_BASE minus /v1}/api/chat, which
+#   honors `think` and `options.num_ctx` (the OpenAI-compat /v1 path SILENTLY DROPS both).
+#   Native mode is required to force think:false on a thinking model like Qwen3.6-35B;
+#   the non-thinking Instruct incumbent works fine either way. Rollback = leave unset.
+LLM_API = os.environ.get("LLM_API", "openai").strip().lower()
+LLM_THINK = os.environ.get("LLM_THINK", "false").strip().lower() == "true"   # ollama mode only
+LLM_NUM_CTX = int(os.environ.get("LLM_NUM_CTX", "0"))                        # ollama mode only; >0 -> options.num_ctx
 MEM_DB = os.environ.get("MEM_DB", "/opt/mesh-ai-bridge/memory.db")
 RETENTION_DAYS = int(os.environ.get("MSG_LOG_RETENTION_DAYS", "90"))
 ADMIN_NODES = {n.strip().lower() for n in os.environ.get("ADMIN_NODES", "").split(",") if n.strip()}
@@ -912,10 +941,27 @@ def library_context(query):
 
 # ---------- llm ----------
 def ask_llm(messages):
-    r = requests.post(LLM_BASE + "/chat/completions", json={
-        "model": MODEL, "max_tokens": MAX_TOKENS, "messages": messages}, timeout=TIMEOUT)
-    r.raise_for_status()
-    out = r.json()["choices"][0]["message"]["content"]
+    if LLM_API == "ollama":
+        # Native /api/chat honors think + options.num_ctx (the /v1 path drops both). Strip a
+        # trailing /v1 so the same LLM_BASE_URL works whichever mode is selected.
+        base = LLM_BASE.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-len("/v1")]
+        opts = {"num_predict": MAX_TOKENS}
+        if LLM_NUM_CTX > 0:
+            opts["num_ctx"] = LLM_NUM_CTX
+        r = requests.post(base + "/api/chat", json={
+            "model": MODEL, "messages": messages, "stream": False,
+            "think": LLM_THINK, "options": opts}, timeout=TIMEOUT)
+        r.raise_for_status()
+        out = r.json()["message"]["content"]
+    else:
+        r = requests.post(LLM_BASE + "/chat/completions", json={
+            "model": MODEL, "max_tokens": MAX_TOKENS, "messages": messages}, timeout=TIMEOUT)
+        r.raise_for_status()
+        out = r.json()["choices"][0]["message"]["content"]
+    # Belt-and-suspenders: strip any <think> block even in native mode (think:false should
+    # prevent it, but a model that ignores the flag must not leak reasoning to the mesh).
     out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
     return re.sub(r"\s+", " ", out)
 
@@ -1364,7 +1410,7 @@ def _send_chunks(chunks, send):
         log("reply {} ({}B): {}".format(i + 1, len(c.encode()), repr(c)))
         time.sleep(CHUNK_DELAY_S)
 
-RADIO_CHECKS = {"ping": "pong", "test": "test OK"}
+RADIO_CHECKS = {"ping": "ping ok", "test": "test ok"}
 # Channel radio checks answer publicly (threaded to the ping) but per-sender
 # cooldown-limited: the bridge is one of several auto-responders on ch0, and an
 # unlimited public pong invites flood abuse. DMs at the bridge are exempt — a
@@ -1475,42 +1521,49 @@ def radio_check_allowed(sender, now, last_map, cooldown_s):
 
 def radio_check_reply(query, packet, node_count=None, online_count=None):
     """Deterministic radio-check responder. "ping"/"test" are mesh convention for
-    "can anyone hear me?" — they must NEVER reach the LLM (which, given an
+    "can anyone hear me?" -- they must NEVER reach the LLM (which, given an
     encyclopedia article about ping and its own prior replies, will roleplay
-    running one — observed 2026-07-14: invented nodes N1-N5 with fake statuses).
-    Returns None unless the query is a bare ping/test; otherwise a signal report
-    from the packet's REAL reception data (hop count, SNR when direct) plus a
-    bridge-status tail — a radio check at the AI node is really asking "is the
-    whole stack alive?", so answer that too."""
+    running one -- observed 2026-07-14: invented nodes N1-N5 with fake statuses).
+    Returns None unless the query is a bare ping/test; otherwise a hop count from
+    the packet's REAL reception data plus a bridge-status tail.
+
+    v20: the reply is deliberately TERSE and pure-ASCII. These auto-acks were the
+    largest packets the bridge emits, and packet size correlates strongly with
+    delivery failure on this mesh (measured 2026-07-24: relayed avg 22.8 B vs
+    failed avg 68.5 B) -- more airtime is more chance of a collision or of no
+    neighbour relaying it. Cutting the prose and the multi-byte "--"/"-"
+    separators took the worst case from 81 B to 48 B.
+
+    DO NOT DROP THE SNR FIELD -- explicit operator requirement (2026-07-25), and
+    the most useful number here: "0 hops" says direct, but not whether the link is
+    +8 dB or scraping the -15 dB floor. Emitted only at hops == 0 (see the inline
+    comment below). Pinned by test_ping_direct_with_snr."""
     q = (query or "").strip().lower().strip("!?.,~ ")
     word = RADIO_CHECKS.get(q)
     if not word:
         return None
     hs, hl = packet.get("hopStart"), packet.get("hopLimit")
-    snr = packet.get("rxSnr")
     hops = None
     if (isinstance(hs, int) and not isinstance(hs, bool)
             and isinstance(hl, int) and not isinstance(hl, bool) and hs >= hl):
         hops = hs - hl
-    if hops == 0:
-        detail = "heard you direct"
-        if isinstance(snr, (int, float)) and not isinstance(snr, bool):
-            detail += ", SNR {} dB".format(round(snr, 2))
-    elif hops is not None:
-        detail = "heard you via {} hop{}".format(hops, "" if hops == 1 else "s")
-    else:
-        detail = None
-    # Every pong teaches the mesh how to invoke the AI. v15: live activity (nodes
-    # heard in the online window) is what a pinger actually wants — total nodedb
-    # size counts weeks-stale entries. Fall back to total-known without lastHeard data.
+    parts = [word]
+    if hops is not None:
+        parts.append("{} hop{}".format(hops, "" if hops == 1 else "s"))
+    # SNR ONLY when hops == 0. On a relayed packet rxSnr is this radio's link to
+    # the LAST RELAY, not the sender's signal -- quoting it would tell a distant
+    # pinger their signal is strong when we have never heard them directly.
+    snr = packet.get("rxSnr")
+    if hops == 0 and isinstance(snr, (int, float)) and not isinstance(snr, bool):
+        parts.append("{} dB".format(round(snr, 2)))
+    # Every reply still teaches the mesh how to invoke the AI, just in 9 bytes.
     if isinstance(online_count, int) and not isinstance(online_count, bool) and online_count > 0:
-        tail = 'bridge + "@ai" up, {} nodes online'.format(online_count)
+        parts.append('"@ai" up, {} online'.format(online_count))
     elif isinstance(node_count, int) and not isinstance(node_count, bool) and node_count > 0:
-        tail = 'bridge + "@ai" online, {} nodes known'.format(node_count)
+        parts.append('"@ai" up, {} known'.format(node_count))
     else:
-        tail = 'bridge + "@ai" online'
-    head = "{} — {}".format(word, detail) if detail else word
-    return "{} · {}".format(head, tail)
+        parts.append('"@ai" up')
+    return ", ".join(parts)
 
 def _inbound_meta(packet, dec):
     """Pull (mesh_id, reply_to_id, is_reaction) from an inbound packet dict.
@@ -1903,9 +1956,9 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v18 starting (net_backup={}): {} model={} prefix={} channels={} db={}".format(
+    log("mesh-ai-bridge v20 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
         "on" if NET_BACKUP else "off",
-        link, MODEL, repr(PREFIX), sorted(ALLOWED), MEM_DB))
+        link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), MEM_DB))
     load_books()
     pub.subscribe(on_receive, "meshtastic.receive")
     pub.subscribe(on_telemetry, "meshtastic.receive.telemetry")   # v7: capture weather telemetry

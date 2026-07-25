@@ -18,40 +18,42 @@ def _extract(func_name, extra_globals=None):
 
 
 def _rc():
-    fn, _ = _extract("radio_check_reply", {"RADIO_CHECKS": {"ping": "pong", "test": "test OK"}})
+    fn, _ = _extract("radio_check_reply", {"RADIO_CHECKS": {"ping": "ping ok", "test": "test ok"}})
     return fn
 
 
 def test_ping_direct_with_snr():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236) ==         "pong — heard you direct, SNR 8.25 dB · bridge + \"@ai\" online, 236 nodes known"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236) ==         "ping ok, 0 hops, 8.25 dB, \"@ai\" up, 236 known"
 
 
 def test_ping_direct_without_snr():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3}) == "pong — heard you direct · bridge + \"@ai\" online"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3}) == "ping ok, 0 hops, \"@ai\" up"
 
 
 def test_ping_multihop_reports_hop_count():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 1}, 10) ==         "pong — heard you via 2 hops · bridge + \"@ai\" online, 10 nodes known"
-    assert fn("ping", {"hopStart": 3, "hopLimit": 2}) == "pong — heard you via 1 hop · bridge + \"@ai\" online"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 1}, 10) ==         "ping ok, 2 hops, \"@ai\" up, 10 known"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 2}) == "ping ok, 1 hop, \"@ai\" up"
+    # rxSnr on a relayed packet is OUR link to the last relay, not the sender's
+    assert fn("ping", {"hopStart": 3, "hopLimit": 1, "rxSnr": 8.25}, 10) ==         "ping ok, 2 hops, \"@ai\" up, 10 known"
 
 
 def test_ping_no_hop_data_bare_word():
     fn = _rc()
-    assert fn("ping", {}) == "pong · bridge + \"@ai\" online"
+    assert fn("ping", {}) == "ping ok, \"@ai\" up"
 
 
 def test_test_word():
     fn = _rc()
-    assert fn("test", {"hopStart": 5, "hopLimit": 4}) == "test OK — heard you via 1 hop · bridge + \"@ai\" online"
+    assert fn("test", {"hopStart": 5, "hopLimit": 4}) == "test ok, 1 hop, \"@ai\" up"
 
 
 def test_case_and_punctuation_normalized():
     fn = _rc()
-    assert fn("  PING! ", {}) == "pong · bridge + \"@ai\" online"
-    assert fn("Test?", {}) == "test OK · bridge + \"@ai\" online"
+    assert fn("  PING! ", {}) == "ping ok, \"@ai\" up"
+    assert fn("Test?", {}) == "test ok, \"@ai\" up"
 
 
 def test_non_checks_return_none():
@@ -69,10 +71,10 @@ def test_reply_fits_one_lora_chunk():
 def test_bool_and_malformed_fields_are_safe():
     fn = _rc()
     # bools are int subclasses; malformed hopStart<hopLimit means unknown, not negative
-    assert fn("ping", {"hopStart": True, "hopLimit": True}) == "pong · bridge + \"@ai\" online"
-    assert fn("ping", {"hopStart": 1, "hopLimit": 3}) == "pong · bridge + \"@ai\" online"
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": True}) == "pong — heard you direct · bridge + \"@ai\" online"
-    assert fn("ping", {}, True) == "pong · bridge + \"@ai\" online"
+    assert fn("ping", {"hopStart": True, "hopLimit": True}) == "ping ok, \"@ai\" up"
+    assert fn("ping", {"hopStart": 1, "hopLimit": 3}) == "ping ok, \"@ai\" up"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": True}) == "ping ok, 0 hops, \"@ai\" up"
+    assert fn("ping", {}, True) == "ping ok, \"@ai\" up"
 
 
 def test_wired_into_both_paths():
@@ -99,17 +101,17 @@ def _co():
 def test_online_count_preferred_over_known():
     fn = _rc()
     assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236, 41) == \
-        "pong — heard you direct, SNR 8.25 dB · bridge + \"@ai\" up, 41 nodes online"
-    assert fn("test", {}, 10, 3) == "test OK · bridge + \"@ai\" up, 3 nodes online"
+        "ping ok, 0 hops, 8.25 dB, \"@ai\" up, 41 online"
+    assert fn("test", {}, 10, 3) == "test ok, \"@ai\" up, 3 online"
 
 
 def test_online_missing_or_zero_falls_back_to_known():
     fn = _rc()
     # no online data (None) or a false-looking 0 -> old total-known tail
-    assert fn("ping", {}, 236, None) == "pong · bridge + \"@ai\" online, 236 nodes known"
-    assert fn("ping", {}, 236, 0) == "pong · bridge + \"@ai\" online, 236 nodes known"
-    assert fn("ping", {}, 236, True) == "pong · bridge + \"@ai\" online, 236 nodes known"
-    assert fn("ping", {}, None, None) == "pong · bridge + \"@ai\" online"
+    assert fn("ping", {}, 236, None) == "ping ok, \"@ai\" up, 236 known"
+    assert fn("ping", {}, 236, 0) == "ping ok, \"@ai\" up, 236 known"
+    assert fn("ping", {}, 236, True) == "ping ok, \"@ai\" up, 236 known"
+    assert fn("ping", {}, None, None) == "ping ok, \"@ai\" up"
 
 
 def test_online_reply_fits_one_lora_chunk():
