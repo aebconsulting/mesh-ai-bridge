@@ -62,11 +62,56 @@ Measured tool-call rate on `"whats the weather in broward"`, n=5 per arm:
 The refusal it produces: *"I cannot provide real-time data like current weather as I have no
 internet connection."* The prompt is actively suppressing a capability the bridge has.
 
+Confirmed in production. The Browardale reply was chunked, and the second chunk said:
+
+```
+02:22:48 out  Browardale, FL. Current: 81F ... I am NOMAD.
+02:22:56 out  I do not have internet access; this data comes from your local bridge link.
+```
+
+It delivered live internet weather and then denied having internet, in consecutive packets.
+
 ### 4. The regexes are the real ceiling
 
 `_LIVE_WX_RE` and `_LIVE_SEARCH_RE` are fixed keyword lists. "what's the surf like at Hollywood
 Beach" matches neither, so `@ai` gets no data and falls back to claiming no internet — while
 SearXNG sits there returning 200. Every new phrasing is a new bug of this class.
+
+### 5. `@ai` refers strangers to our private apps, and pads replies with filler
+
+The system prompt ends its capability guardrail with *"say plainly that you cannot and point to
+the Meridian dashboard."* The model applies that far past the intended case — it volunteers the
+referral on plain knowledge questions nobody gated:
+
+```
+03:10:28 in   @ai how do i read SNR for meshtastic?
+03:10:43 out  SNR indicates signal quality relative to noise in dB. Higher is better...
+03:10:51 out  Use the Meridian dashboard to view real-time metrics. I cannot run commands
+              or check live node status to provide current readings for your mesh.
+```
+
+Three problems. Meridian is **LAN-only** — the mesh has 130+ nodes and most of them are
+strangers who cannot reach it, so the advice is useless to them and needlessly names internal
+infrastructure. It arrives as a **second LoRa packet**, doubling airtime on a mesh that just
+recovered from `MAX_RETRANSMIT` failures. And nobody asked.
+
+The same replies also carry sign-off filler (`"I am NOMAD."`), unsolicited capability
+disclaimers, and non-ASCII characters (`°` costs 2 bytes in UTF-8) — all of which v20 explicitly
+stripped from the radio-check path for airtime reasons, but which still leak through the LLM
+path.
+
+Measured across 4 query types, n=6 each (flagging internal-app referrals, sign-offs, and
+non-ASCII):
+
+| Query | Live prompt | v21 prompt |
+| --- | --- | --- |
+| "how do i read SNR for meshtastic?" | 6/6 flagged | **0/6** |
+| "whats a good antenna height" | 3/6 | **0/6** |
+| "can you ping node RZRM for me" | 6/6 | **0/6** (and 185 -> 104 chars) |
+| "how do i check if my messages are getting out" | 6/6 | **0/6** |
+
+Generic advice naming the *official Meshtastic app* survives and should — that is correct
+guidance for reading SNR, and is not one of our builds.
 
 ## Decisions
 
@@ -166,7 +211,13 @@ The US zip path (`zippopotam.us`, 5-digit fullmatch) is unchanged.
 
 ### System prompt
 
-Remove `", and you have no internet access"`. Add:
+Two deletions:
+
+1. Remove `", and you have no internet access"` (root cause 3).
+2. Remove `"and point to the Meridian dashboard"`, leaving `"say plainly that you cannot, and
+   stop there."` (root cause 5).
+
+Two additions:
 
 > You reach the internet ONLY by calling a tool. For any question about live or current
 > conditions — weather, news, prices, scores, schedules — you MUST call the appropriate tool
@@ -175,11 +226,24 @@ Remove `", and you have no internet access"`. Add:
 > get_weather with no place. If a tool fails or returns nothing, say plainly you could not
 > reach it.
 
+> Answer ONLY what was asked. Never recommend, name, or refer the user to any website, app,
+> dashboard or other service. Do not sign off, do not name yourself, and do not volunteer
+> disclaimers about your capabilities or about where your data came from. Use plain ASCII
+> only — no degree signs, em dashes or other non-ASCII characters; they cost double the
+> airtime.
+
+The second clause is deliberately absolute ("any website, app, dashboard or other service")
+rather than naming Meridian. Naming it invites the model to reason about exceptions; a blanket
+prohibition measured 0/24. It does not suppress generic advice that happens to mention the
+official Meshtastic app, which is correct guidance and was still produced under the new prompt.
+
 Every other guardrail clause stays verbatim — the "cannot ping/scan/read live mesh status" and
 "NEVER invent node names, signal readings, timestamps, or network status" rules are load-bearing
 against the v8-era fabrication failure class and are NOT relaxed.
 
 This is an env change on the deployed app, so it ships as part of the deploy PUT, not the image.
+It is independently deployable: the prompt fix alone resolves root causes 3 and 5 without the
+new image, which makes it a usable fast path if the tool loop needs more bake time.
 
 ### Offline behavior
 
@@ -220,7 +284,10 @@ stub the network):
    result rather than an exception.
 5. Loop caps at one round.
 6. Zip path still routes to zippopotam.
-7. Existing 183 tests stay green. **`test_bridge_v17.py` and `test_bridge_v18.py` pin the banner
+7. Reply hygiene — the shipped `SYSTEM_PROMPT` string contains neither `"no internet access"`
+   nor `"Meridian"`, and contains the referral-ban and ASCII-only clauses. (A string assertion
+   on the env value; the behavioral rates above are measured, not unit-testable.)
+8. Existing 183 tests stay green. **`test_bridge_v17.py` and `test_bridge_v18.py` pin the banner
    version string** — both must be updated for the v21 bump or the suite fails.
 
 ## Deploy
