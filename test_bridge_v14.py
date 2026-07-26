@@ -18,42 +18,42 @@ def _extract(func_name, extra_globals=None):
 
 
 def _rc():
-    fn, _ = _extract("radio_check_reply", {"RADIO_CHECKS": {"ping": "ping ok", "test": "test ok"}})
+    fn, _ = _extract("radio_check_reply", {"RADIO_CHECKS": {"ping": "ACK", "test": "ACK"}})
     return fn
 
 
 def test_ping_direct_with_snr():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236) ==         "ping ok, 0 hops, 8.25 dB, \"@ai\" up, 236 known"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236) ==         "ACK,0 hops,8.25 dB,\"@ai\" up,236 nodes"
 
 
 def test_ping_direct_without_snr():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3}) == "ping ok, 0 hops, \"@ai\" up"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3}) == "ACK,0 hops,\"@ai\" up"
 
 
 def test_ping_multihop_reports_hop_count():
     fn = _rc()
-    assert fn("ping", {"hopStart": 3, "hopLimit": 1}, 10) ==         "ping ok, 2 hops, \"@ai\" up, 10 known"
-    assert fn("ping", {"hopStart": 3, "hopLimit": 2}) == "ping ok, 1 hop, \"@ai\" up"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 1}, 10) ==         "ACK,2 hops,\"@ai\" up,10 nodes"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 2}) == "ACK,1 hop,\"@ai\" up"
     # rxSnr on a relayed packet is OUR link to the last relay, not the sender's
-    assert fn("ping", {"hopStart": 3, "hopLimit": 1, "rxSnr": 8.25}, 10) ==         "ping ok, 2 hops, \"@ai\" up, 10 known"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 1, "rxSnr": 8.25}, 10) ==         "ACK,2 hops,\"@ai\" up,10 nodes"
 
 
 def test_ping_no_hop_data_bare_word():
     fn = _rc()
-    assert fn("ping", {}) == "ping ok, \"@ai\" up"
+    assert fn("ping", {}) == "ACK,\"@ai\" up"
 
 
 def test_test_word():
     fn = _rc()
-    assert fn("test", {"hopStart": 5, "hopLimit": 4}) == "test ok, 1 hop, \"@ai\" up"
+    assert fn("test", {"hopStart": 5, "hopLimit": 4}) == "ACK,1 hop,\"@ai\" up"
 
 
 def test_case_and_punctuation_normalized():
     fn = _rc()
-    assert fn("  PING! ", {}) == "ping ok, \"@ai\" up"
-    assert fn("Test?", {}) == "test ok, \"@ai\" up"
+    assert fn("  PING! ", {}) == "ACK,\"@ai\" up"
+    assert fn("Test?", {}) == "ACK,\"@ai\" up"
 
 
 def test_non_checks_return_none():
@@ -71,10 +71,10 @@ def test_reply_fits_one_lora_chunk():
 def test_bool_and_malformed_fields_are_safe():
     fn = _rc()
     # bools are int subclasses; malformed hopStart<hopLimit means unknown, not negative
-    assert fn("ping", {"hopStart": True, "hopLimit": True}) == "ping ok, \"@ai\" up"
-    assert fn("ping", {"hopStart": 1, "hopLimit": 3}) == "ping ok, \"@ai\" up"
-    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": True}) == "ping ok, 0 hops, \"@ai\" up"
-    assert fn("ping", {}, True) == "ping ok, \"@ai\" up"
+    assert fn("ping", {"hopStart": True, "hopLimit": True}) == "ACK,\"@ai\" up"
+    assert fn("ping", {"hopStart": 1, "hopLimit": 3}) == "ACK,\"@ai\" up"
+    assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": True}) == "ACK,0 hops,\"@ai\" up"
+    assert fn("ping", {}, True) == "ACK,\"@ai\" up"
 
 
 def test_wired_into_both_paths():
@@ -101,17 +101,17 @@ def _co():
 def test_online_count_preferred_over_known():
     fn = _rc()
     assert fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 8.25}, 236, 41) == \
-        "ping ok, 0 hops, 8.25 dB, \"@ai\" up, 41 online"
-    assert fn("test", {}, 10, 3) == "test ok, \"@ai\" up, 3 online"
+        "ACK,0 hops,8.25 dB,\"@ai\" up,41 nodes"
+    assert fn("test", {}, 10, 3) == "ACK,\"@ai\" up,3 nodes"
 
 
 def test_online_missing_or_zero_falls_back_to_known():
     fn = _rc()
     # no online data (None) or a false-looking 0 -> old total-known tail
-    assert fn("ping", {}, 236, None) == "ping ok, \"@ai\" up, 236 known"
-    assert fn("ping", {}, 236, 0) == "ping ok, \"@ai\" up, 236 known"
-    assert fn("ping", {}, 236, True) == "ping ok, \"@ai\" up, 236 known"
-    assert fn("ping", {}, None, None) == "ping ok, \"@ai\" up"
+    assert fn("ping", {}, 236, None) == "ACK,\"@ai\" up,236 nodes"
+    assert fn("ping", {}, 236, 0) == "ACK,\"@ai\" up,236 nodes"
+    assert fn("ping", {}, 236, True) == "ACK,\"@ai\" up,236 nodes"
+    assert fn("ping", {}, None, None) == "ACK,\"@ai\" up"
 
 
 def test_online_reply_fits_one_lora_chunk():
@@ -139,6 +139,38 @@ def test_count_online_no_usable_data_returns_none():
     assert fn({}, 1000.0) is None
     assert fn(None, 1000.0) is None
     assert fn({"!a": {}, "!b": None, "!c": {"lastHeard": False}}, 1000.0) is None
+
+
+# ---------- v21: "ACK" prefix, comma-packed, "nodes" tail ----------
+
+def test_v21_exact_wire_format():
+    """The operator-specified shape: ACK,<n> hops,"@ai" up,<n> nodes (SNR only when direct).
+    Pinned literally because this string IS the wire format, and every byte is airtime."""
+    fn = _rc()
+    direct = fn("ping", {"hopStart": 3, "hopLimit": 3, "rxSnr": 10.25}, 300, 132)
+    relayed = fn("test", {"hopStart": 3, "hopLimit": 1}, 300, 132)
+    assert direct == 'ACK,0 hops,10.25 dB,"@ai" up,132 nodes'
+    assert relayed == 'ACK,2 hops,"@ai" up,132 nodes'
+    # v20 was 47 B direct / 37 B relayed; the ACK+comma-pack must not regress that
+    assert len(direct.encode("utf-8")) == 38
+    assert len(relayed.encode("utf-8")) == 29
+
+
+def test_v21_is_pure_ascii_and_unspaced():
+    fn = _rc()
+    for pkt in ({"hopStart": 3, "hopLimit": 3, "rxSnr": -14.5}, {"hopStart": 7, "hopLimit": 0}, {}):
+        for word in ("ping", "test"):
+            out = fn(word, pkt, 300, 132)
+            out.encode("ascii")                 # raises if a multi-byte char crept back in
+            assert ", " not in out, out         # comma-packed: no space after any separator
+            assert out.startswith("ACK"), out
+
+
+def test_v21_both_words_answer_ack():
+    """ping and test are indistinguishable in the reply - the ACK is about the link,
+    not about which word was typed."""
+    fn = _rc()
+    assert fn("ping", {}, 300, 132) == fn("test", {}, 300, 132) == 'ACK,"@ai" up,132 nodes'
 
 
 def _rca():

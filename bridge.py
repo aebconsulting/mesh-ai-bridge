@@ -1410,7 +1410,7 @@ def _send_chunks(chunks, send):
         log("reply {} ({}B): {}".format(i + 1, len(c.encode()), repr(c)))
         time.sleep(CHUNK_DELAY_S)
 
-RADIO_CHECKS = {"ping": "ping ok", "test": "test ok"}
+RADIO_CHECKS = {"ping": "ACK", "test": "ACK"}
 # Channel radio checks answer publicly (threaded to the ping) but per-sender
 # cooldown-limited: the bridge is one of several auto-responders on ch0, and an
 # unlimited public pong invites flood abuse. DMs at the bridge are exempt — a
@@ -1534,6 +1534,16 @@ def radio_check_reply(query, packet, node_count=None, online_count=None):
     neighbour relaying it. Cutting the prose and the multi-byte "--"/"-"
     separators took the worst case from 81 B to 48 B.
 
+    v21 wire format (operator-specified, pinned by test_v21_exact_wire_format):
+
+        ACK,<n> hops,<snr> dB,"@ai" up,<n> nodes     direct  -> 38 B
+        ACK,<n> hops,"@ai" up,<n> nodes              relayed -> 29 B
+
+    Both "ping" and "test" answer "ACK" -- the reply is about the LINK, not about
+    which word was typed. Separators are bare commas with NO trailing space: three
+    spaces is three bytes, and this packet is pure overhead on every radio check.
+    Down from v20's 47 B / 37 B.
+
     DO NOT DROP THE SNR FIELD -- explicit operator requirement (2026-07-25), and
     the most useful number here: "0 hops" says direct, but not whether the link is
     +8 dB or scraping the -15 dB floor. Emitted only at hops == 0 (see the inline
@@ -1557,13 +1567,16 @@ def radio_check_reply(query, packet, node_count=None, online_count=None):
     if hops == 0 and isinstance(snr, (int, float)) and not isinstance(snr, bool):
         parts.append("{} dB".format(round(snr, 2)))
     # Every reply still teaches the mesh how to invoke the AI, just in 9 bytes.
+    # v21: the tail reads "N nodes" in both branches. The online count is still
+    # PREFERRED over the nodedb total -- only the label is shared, and the number
+    # itself is what distinguishes them (pinned in test_online_count_preferred_over_known).
     if isinstance(online_count, int) and not isinstance(online_count, bool) and online_count > 0:
-        parts.append('"@ai" up, {} online'.format(online_count))
+        parts.append('"@ai" up,{} nodes'.format(online_count))
     elif isinstance(node_count, int) and not isinstance(node_count, bool) and node_count > 0:
-        parts.append('"@ai" up, {} known'.format(node_count))
+        parts.append('"@ai" up,{} nodes'.format(node_count))
     else:
         parts.append('"@ai" up')
-    return ", ".join(parts)
+    return ",".join(parts)
 
 def _inbound_meta(packet, dec):
     """Pull (mesh_id, reply_to_id, is_reaction) from an inbound packet dict.
@@ -1956,7 +1969,7 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v20 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
+    log("mesh-ai-bridge v21 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
         "on" if NET_BACKUP else "off",
         link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), MEM_DB))
     load_books()
