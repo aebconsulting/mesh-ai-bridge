@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v20 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v21 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
 
-v20: the ping/test radio-check reply is TERSE and pure-ASCII -- 48 B worst case,
-down from 81 B. Packet size correlates strongly with delivery failure on this mesh
-(measured 2026-07-24: relayed messages averaged 22.8 B, failed ones 68.5 B) and these
-auto-acks were the largest packets the bridge emits. Format is
-'<word> ok, <n> hops, <snr> dB, "@ai" up, <n> online'. What was CUT: the prose
-("heard you direct", "bridge + ...") and the multi-byte "--"/"-" separators.
+v21: the ping/test radio-check reply is 'ACK,<n> hops,<snr> dB,"@ai" up,<n> nodes'
+-- 38 B direct / 29 B relayed, down from v20's 47 B / 37 B. Both "ping" and "test"
+answer "ACK": the reply is about the LINK, not about which word was typed. Separators
+are bare commas with NO trailing space (three spaces is three bytes, and this packet is
+pure overhead on every radio check), and the tail label is "nodes" in both the
+online-count and nodedb-total branches -- the online count is still PREFERRED, and the
+number itself is what distinguishes them.
+
+v20: made that reply TERSE and pure-ASCII. Packet size correlates strongly with
+delivery failure on this mesh (measured 2026-07-24: relayed messages averaged 22.8 B,
+failed ones 68.5 B) and these auto-acks were the largest packets the bridge emits.
+What was CUT: the prose ("heard you direct", "bridge + ...") and the multi-byte
+"--"/"-" separators, taking the worst case from 81 B to 48 B.
 
 SNR IS REQUIRED AND MUST NOT BE REMOVED -- explicit operator requirement
 (2026-07-25). It is the most useful number in a radio check: "0 hops" says the
