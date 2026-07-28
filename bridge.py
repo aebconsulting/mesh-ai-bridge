@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v21 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v22 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v22: radio-check replies are HELD for a short anti-collision delay before TX
+(RADIO_CHECK_DELAY_S base + uniform 0..RADIO_CHECK_JITTER_S, defaults 3+0..2s).
+An instant reply transmits while the pinging packet is still being rebroadcast
+across the mesh (hop_limit 7) and while the OTHER auto-responder bots answer the
+same ping — a storm our own carrier-sense cannot hear (hidden nodes), so the
+pinger never receives us. The base delay lets the flood settle; the RANDOM
+jitter decorrelates us from the other bots (a fixed delay would just relocate
+the pile-up). Scheduled via timer, never a sleep — on_receive runs on the radio
+pubsub thread. RADIO_CHECK_DELAY_S=0 + RADIO_CHECK_JITTER_S=0 restores v21
+instant behavior. See radio_check_delay() / schedule_radio_check_send().
 
 v21: the ping/test radio-check reply is 'ACK,<n> hops,<snr> dB,"@ai" up,<n> nodes'
 -- 38 B direct / 29 B relayed, down from v20's 47 B / 37 B. Both "ping" and "test"
@@ -63,9 +74,10 @@ instead of total nodedb size, which counts weeks-stale entries. Falls back to
 
 v14 adds a deterministic radio-check responder: "@ai ping"/"@ai test", bare
 "ping"/"test" DMs at the bridge, and bare channel radio checks (per-sender
-cooldown, RADIO_CHECK_CHANNEL=0 to disable) answer instantly with the
-mesh-conventional report (hop count, SNR when direct) from the packet's real
-reception data — never touching the LLM, the queue, or conversation history.
+cooldown, RADIO_CHECK_CHANNEL=0 to disable) answer deterministically (since
+v22 after the anti-collision hold) with the mesh-conventional report (hop
+count, SNR when direct) from the packet's real reception data — never touching
+the LLM, the queue, or conversation history.
 LLM ping-roleplay hallucinations were observed when these reached the model.
 
 v13 adds multi-collection retrieval: QDRANT_COLLECTIONS (comma-separated) searches every
@@ -102,7 +114,7 @@ v2 added SQLite memory (per-sender conversation history + long-term facts).
 that sender recent turns in context. Env-configured; drops on LLM failure;
 rate-limited; channel-scoped; LoRa-sized replies.
 """
-import os, re, sys, time, threading, collections, sqlite3, json, hmac, math
+import os, re, sys, time, threading, collections, sqlite3, json, hmac, math, random
 import queue as _queue
 import requests
 from pubsub import pub
@@ -1425,6 +1437,33 @@ RADIO_CHECKS = {"ping": "ACK", "test": "ACK"}
 # retransmits). Set RADIO_CHECK_CHANNEL=0 to go DM-only if the mesh complains.
 RADIO_CHECK_CHANNEL = os.environ.get("RADIO_CHECK_CHANNEL", "1").lower() in ("1", "true", "yes")
 RADIO_CHECK_COOLDOWN_S = int(os.environ.get("RADIO_CHECK_COOLDOWN_S", "120"))
+# v22: hold every radio-check reply base + uniform(0, jitter) seconds before TX.
+# The ping's own rebroadcast flood and the other bots' pongs occupy the channel
+# right after decode — hidden-node traffic our radio's carrier-sense can't hear,
+# so an instant TX collides and the pinger hears nothing. Jitter MUST be random:
+# every bot that adds the same fixed delay just relocates the pile-up.
+RADIO_CHECK_DELAY_S = float(os.environ.get("RADIO_CHECK_DELAY_S", "3"))
+RADIO_CHECK_JITTER_S = float(os.environ.get("RADIO_CHECK_JITTER_S", "2"))
+
+def radio_check_delay(base=None, jitter=None, rand=random.uniform):
+    """Seconds to hold a radio-check reply. Negative env values behave as 0."""
+    b = max(0.0, RADIO_CHECK_DELAY_S if base is None else base)
+    j = max(0.0, RADIO_CHECK_JITTER_S if jitter is None else jitter)
+    return b + (rand(0.0, j) if j > 0 else 0.0)
+
+def schedule_radio_check_send(send_fn, delay_s=None, timer_factory=None):
+    """Run send_fn after the anti-collision hold WITHOUT blocking the caller —
+    on_receive runs on the meshtastic pubsub thread, where a sleep would stall
+    every subsequent packet (including ack correlation). delay <= 0 sends
+    inline (the v21 behavior). Returns the started Timer, or None if inline."""
+    d = radio_check_delay() if delay_s is None else delay_s
+    if d <= 0:
+        send_fn()
+        return None
+    t = (timer_factory or threading.Timer)(d, send_fn)
+    t.daemon = True
+    t.start()
+    return t
 # v15: pong reports nodes heard within this window (2h = the dashboard's "online"
 # convention, so the pong and Meridian agree) instead of total nodedb size.
 ONLINE_WINDOW_S = int(os.environ.get("ONLINE_WINDOW_S", "7200"))
@@ -1724,12 +1763,14 @@ def on_receive(packet=None, interface=None):
             rc = radio_check_reply(text, packet, len(_nodes), live_online_count(_nodes, time.time()))
             if rc is not None and not _is_duplicate(packet.get("id")):
                 if is_dm:
-                    _send_and_log(lambda: interface.sendText(rc, destinationId=sender, wantAck=True, replyId=mesh_id),
-                                  sender, node_name, ch, True, True, rc, reply_to_id=mesh_id)
+                    schedule_radio_check_send(lambda: _send_and_log(
+                        lambda: interface.sendText(rc, destinationId=sender, wantAck=True, replyId=mesh_id),
+                        sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
                 elif (RADIO_CHECK_CHANNEL and ch in ALLOWED
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
-                    _send_and_log(lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
-                                  sender, node_name, ch, False, True, rc, reply_to_id=mesh_id)
+                    schedule_radio_check_send(lambda: _send_and_log(
+                        lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
+                        sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
             return
         query = text[len(PREFIX):].strip()
         if is_dm:
@@ -1756,13 +1797,15 @@ def on_receive(packet=None, interface=None):
             log("dropping duplicate retransmit from {} (pkt_id={}, query={!r})".format(
                 sender, packet.get("id"), query))
             return
-        # Radio checks are answered deterministically and immediately — never queued,
-        # never sent to the LLM, exempt from the cooldown (an unanswered radio check
-        # is indistinguishable from a dead node, which defeats its purpose).
+        # Radio checks are answered deterministically — never queued, never sent to
+        # the LLM, exempt from the cooldown (an unanswered radio check is
+        # indistinguishable from a dead node, which defeats its purpose). Held for
+        # the v22 anti-collision delay like the bare-word form.
         _nodes = getattr(interface, "nodes", None) or {}
         rc = radio_check_reply(query, packet, len(_nodes), live_online_count(_nodes, time.time()))
         if rc is not None:
-            send(rc)   # the quoted-send wrapper threads it to the ping via replyId
+            # the quoted-send wrapper threads it to the ping via replyId
+            schedule_radio_check_send(lambda: send(rc))
             return
         # "more" is a user-pulled continuation of an already-generated reply — exempting it
         # from the cooldown lets the next installment come immediately (dedup still applies).
@@ -1976,7 +2019,7 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v21 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
+    log("mesh-ai-bridge v22 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
         "on" if NET_BACKUP else "off",
         link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), MEM_DB))
     load_books()
