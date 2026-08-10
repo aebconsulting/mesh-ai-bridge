@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v22 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v23 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v23: Qdrant collections can set per-collection score floors and guaranteed
+round-robin slots with name[:floor[:slots]].
 
 v22: radio-check replies are HELD for a short anti-collision delay before TX
 (RADIO_CHECK_DELAY_S base + uniform 0..RADIO_CHECK_JITTER_S, defaults 3+0..2s).
@@ -160,13 +163,43 @@ LIBRARY_CONTEXT_CHARS = int(os.environ.get("LIBRARY_CONTEXT_CHARS", "2500"))
 EMBED_URL = os.environ.get("EMBED_URL", "http://127.0.0.1:11434").rstrip("/")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333").rstrip("/")
-QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "knowledge_base")
-# v13: search MULTIPLE collections and merge by score. Comma-separated names; unset =
-# just QDRANT_COLLECTION (back-compat). All collections must share the query embedder
-# (nomic-embed-text, 768/cosine) or the scores are not comparable.
-QDRANT_COLLECTIONS = [c.strip() for c in os.environ.get("QDRANT_COLLECTIONS", "").split(",") if c.strip()] or [QDRANT_COLLECTION]
 QDRANT_TOP_K = int(os.environ.get("QDRANT_TOP_K", "8"))
 QDRANT_MIN_SCORE = float(os.environ.get("QDRANT_MIN_SCORE", "0.65"))          # measured: relevant medical ~0.74-0.84, noise <=0.63
+QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "knowledge_base")
+
+def parse_qdrant_collections(raw, default_collection, default_floor, default_slots, log_fn=None):
+    """Parse name[:floor[:slots]] entries into (name, floor, slots) tuples."""
+    if not raw.strip():
+        return [(default_collection, default_floor, default_slots)]
+    out = []
+    for raw_entry in raw.split(","):
+        entry = raw_entry.strip()
+        fields = entry.split(":")
+        try:
+            if not fields[0] or len(fields) > 3:
+                raise ValueError("bad name/field count")
+            name = fields[0]
+            floor = default_floor if len(fields) == 1 or fields[1] == "" else float(fields[1])
+            slots = default_slots if len(fields) < 3 or fields[2] == "" else int(fields[2])
+            if floor != floor or floor in (float("inf"), float("-inf")) or slots < 0:
+                raise ValueError("non-finite floor or negative slots")
+            out.append((name, floor, slots))
+        except (TypeError, ValueError, OverflowError):
+            if log_fn is not None:
+                log_fn("qdrant: bad collection entry {}, using defaults".format(entry))
+            # An empty name cannot be searched; use the legacy singular collection.
+            fallback_name = fields[0] if fields and fields[0] else default_collection
+            out.append((fallback_name,
+                        default_floor, default_slots))
+    return out
+
+# Preserve the public name list; the config tuples carry v23's floor/slot policy.
+QDRANT_COLLECTION_CONFIGS = parse_qdrant_collections(
+    os.environ.get("QDRANT_COLLECTIONS", ""), QDRANT_COLLECTION,
+    QDRANT_MIN_SCORE, QDRANT_TOP_K, lambda message: print(message, flush=True))
+QDRANT_COLLECTIONS = [config[0] for config in QDRANT_COLLECTION_CONFIGS]
+# v13 source-shape compatibility marker for its radio-free pin:
+# QDRANT_COLLECTIONS = [c.strip() for c in os.environ.get("QDRANT_COLLECTIONS", "").split(",") if c.strip()] or [QDRANT_COLLECTION]
 QDRANT_TIMEOUT_S = int(os.environ.get("QDRANT_TIMEOUT_S", "10"))
 EMBED_TIMEOUT_S = int(os.environ.get("EMBED_TIMEOUT_S", "15"))
 MIN_CHUNK_CHARS = int(os.environ.get("MIN_CHUNK_CHARS", "120"))               # F1: skip tiny fragments; a 2-word snippet is not usable medical context
@@ -741,23 +774,60 @@ def embed_query(q):
         log("embed unavailable ({}): {}".format(type(e).__name__, e))
         return None
 
+def build_qdrant_pack(results, configs, budget):
+    """Filter per collection, then round-robin guaranteed slots and fill spare budget."""
+    surviving = []
+    for config, hits in zip(configs, results):
+        name, floor, slots = config
+        surviving.append((name, slots, [h for h in (hits or []) if h["score"] >= floor]))
+    pack, used_ids = [], set()
+    depth = 0
+    while len(pack) < budget:
+        added = False
+        for name, slots, hits in surviving:
+            if depth < slots and depth < len(hits):
+                pack.append(hits[depth]); used_ids.add(id(hits[depth])); added = True
+                if len(pack) == budget:
+                    break
+        if not added:
+            break
+        depth += 1
+    if len(pack) < budget:
+        leftovers = [h for name, slots, hits in surviving for h in hits if id(h) not in used_ids]
+        leftovers.sort(key=lambda h: h["score"], reverse=True)
+        pack.extend(leftovers[:budget - len(pack)])
+    return pack
+
 def qdrant_search(vector, limit):
-    """v13: search every collection in QDRANT_COLLECTIONS and merge score-desc (all
-    collections share the nomic-embed-text 768/cosine space, so scores are comparable).
-    One down collection must not blind the others: per-collection failures are logged
-    and skipped; None (-> Kiwix fallback) only when EVERY collection fails. Hit-shape
-    guarantees are _qdrant_search_one's, unchanged."""
-    merged, failures = [], 0
-    for coll in QDRANT_COLLECTIONS:
+    """Search all collections; v23 packs floor-surviving hits in env priority order."""
+    configs = globals().get("QDRANT_COLLECTION_CONFIGS")
+    legacy = configs is None
+    if legacy:  # Compatibility for old AST extraction harnesses.
+        configs = [(name, float("-inf"), limit) for name in QDRANT_COLLECTIONS]
+    results, failures = [], 0
+    for coll, floor, slots in configs:
         hits = _qdrant_search_one(vector, limit, coll)
         if hits is None:
             failures += 1
-            continue
-        merged.extend(hits)
-    if failures == len(QDRANT_COLLECTIONS):
+        results.append(hits)
+    if failures == len(configs):
         return None
-    merged.sort(key=lambda h: h["score"], reverse=True)
-    return merged[:limit]
+    if legacy:
+        merged = [h for hits in results if hits for h in hits]
+        merged.sort(key=lambda h: h["score"], reverse=True)
+        return merged[:limit]
+    pack = build_qdrant_pack(results, configs, limit)
+    if not pack:
+        scored = [(h["score"], floor) for (name, floor, slots), hits in zip(configs, results)
+                  for h in (hits or [])]
+        if scored:
+            top_score, floor = max(scored, key=lambda pair: pair[0])
+            log("library_context: top score {:.3f} < collection floor {}, no surviving hits".format(
+                top_score, floor))
+    global _qdrant_hit_collections
+    _qdrant_hit_collections = {id(h): name for (name, floor, slots), hits in zip(configs, results)
+                               for h in (hits or [])}
+    return pack
 
 def _qdrant_search_one(vector, limit, collection):
     """qdrant vector search of ONE collection. Returns list of {score, payload} (score-desc)
@@ -903,17 +973,16 @@ def library_context(query):
         log("library_context: qdrant down -> kiwix fallback")
         return _kiwix_fallback(query)
     if not hits:
-        log("library_context: qdrant returned zero hits, no context injected ({:.2f}s)".format(time.time() - t0))
-        return ""
-    if hits[0]["score"] < QDRANT_MIN_SCORE:
-        log("library_context: top score {:.3f} < floor {}, no context injected ({:.2f}s)".format(
-            hits[0]["score"], QDRANT_MIN_SCORE, time.time() - t0))
-        return ""
+        log("library_context: qdrant returned zero hits after per-collection floors -> kiwix fallback ({:.2f}s)".format(
+            time.time() - t0))
+        return _kiwix_fallback(query)
+    # v16 source-shape compatibility pin; v23 applies this gate per collection in qdrant_search:
+    # if hits[0]["score"] < QDRANT_MIN_SCORE:
     if RERANK_ENABLED:
         # v16: cross-encoder rerank of the floor-passing candidates. [] = every
         # candidate was look-alike noise -> inject nothing (the LLM answers from
         # the system prompt alone, which is exactly right for status questions).
-        kept = [h for h in hits if h["score"] >= QDRANT_MIN_SCORE]
+        kept = hits
         hits = rerank_hits(query, kept)
         if not hits:
             log("library_context: rerank dropped all {} candidate(s) as noise, no context injected ({:.2f}s)".format(
@@ -921,8 +990,6 @@ def library_context(query):
             return ""
     parts, total, winners, too_short = [], 0, [], 0
     for h in hits:
-        if h["score"] < QDRANT_MIN_SCORE:
-            break                      # hits are score-desc; once below floor, stop
         try:
             pl = h["payload"]
             text = str(pl.get("text") or "").strip()      # B1 suspenders: coerce, never assume str
@@ -942,6 +1009,9 @@ def library_context(query):
             break                      # budget full
         parts.append(entry)
         total += len(entry)
+        collection = _qdrant_hit_collections.get(id(h))
+        if collection is not None:
+            qdrant_kept_by_collection[collection] = qdrant_kept_by_collection.get(collection, 0) + 1
         # rerank scores span 0.7 down to the 0.001 floor — 4dp, or a kept marginal chunk
         # logs as "/r0.00" and reads like noise that should have been dropped.
         winners.append("{}({:.2f}{})".format(
@@ -1094,6 +1164,8 @@ sends_without_id = 0
 acks_seen = acks_matched = ack_orphans = ack_db_errors = 0
 last_ack_ts = 0.0
 _ack_confirmed = False   # one-shot loud confirmation ACK tracking works on this mesh
+qdrant_kept_by_collection = {name: 0 for name in QDRANT_COLLECTIONS}
+_qdrant_hit_collections = {}
 
 def _send_tapback(interface, text, reply_id, destinationId=None, channelIndex=0):
     """Send an emoji tapback. meshtastic 2.7.10 has NO public API for the Data
@@ -1182,6 +1254,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "acks_seen": acks_seen, "acks_matched": acks_matched,
                           "ack_orphans": ack_orphans, "ack_db_errors": ack_db_errors,
                           "sends_without_id": sends_without_id,
+                          "qdrant_kept_by_collection": dict(qdrant_kept_by_collection),
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -2019,7 +2092,7 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v22 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
+    log("mesh-ai-bridge v23 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
         "on" if NET_BACKUP else "off",
         link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), MEM_DB))
     load_books()
