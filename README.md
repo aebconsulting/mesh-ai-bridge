@@ -216,6 +216,17 @@ The bridge doesn't ship a UI, but it exposes everything one needs:
 
 Bind `SEND_PORT` to a private/container network only — it is not meant to face the internet.
 
+### Known `/api/send` consumers
+
+Before changing the send API's contract (token header, payload shape, `CHUNK_BYTES`
+text cap, `ALLOWED_CHANNELS`, rate-limit semantics), check the clients that build on it:
+
+- [**NOMAD Mesh Dashboard**](https://github.com/aebconsulting/nomad-mesh-dashboard) — operator send box (browser → dashboard → bridge).
+- [**MeshWX** (bridge-transport fork)](https://github.com/aebconsulting/MeshWX) — NWS/IPAWS weather alerts broadcast through the bridge; caps messages at the bridge's 190-byte limit, retries on 429, DMs its test sends. Its `tests/test_bridge_transport.py` pins this API's wire contract from the client side.
+
+All consumers share one rate bucket (`SEND_PER_MIN`/`SEND_COOLDOWN_S`) — that is by
+design, so no single client can starve the radio.
+
 ## Security notes
 
 - The send API is **token-gated** (constant-time compare) and **disabled** unless
