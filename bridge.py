@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v23 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v24 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v24 replaces the v23 startup line ("mesh-ai-bridge v23 starting") and the
+channel-pong guard "RADIO_CHECK_CHANNEL and ch in ALLOWED" with a persisted,
+runtime-selectable subset of operator-send channels.
 
 v23: Qdrant collections can set per-collection score floors and guaranteed
 round-robin slots with name[:floor[:slots]].
@@ -136,6 +140,9 @@ LLM_BASE = os.environ.get("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 MODEL = os.environ.get("LLM_MODEL", "deepseek-r1:8b")
 PREFIX = os.environ.get("TRIGGER_PREFIX", "@ai").lower()
 ALLOWED = {int(c) for c in os.environ.get("ALLOWED_CHANNELS", "0").split(",") if c.strip() != ""}
+_ai_env = os.environ.get("AI_CHANNELS", "").strip()
+AI_DEFAULT = ({int(c) for c in _ai_env.split(",") if c.strip() != ""} & ALLOWED) if _ai_env else set(ALLOWED)
+ai_channels = set(AI_DEFAULT)
 CHUNK = int(os.environ.get("CHUNK_BYTES", "190"))
 MAX_CHUNKS = int(os.environ.get("MAX_REPLY_CHUNKS", "2"))          # channel replies: shared airtime, stay lean
 MAX_CHUNKS_DM = int(os.environ.get("MAX_REPLY_CHUNKS_DM", "3"))    # DMs: point-to-point, room for a full answer
@@ -270,6 +277,7 @@ def db():
     c.execute("PRAGMA busy_timeout=5000")
     c.execute("CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, sender TEXT, role TEXT, content TEXT, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, sender TEXT, content TEXT, ts REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
     # msg_log: EVERY mesh text message seen (in + out), for the dashboard feed.
     c.execute("CREATE TABLE IF NOT EXISTS msg_log(id INTEGER PRIMARY KEY, ts REAL, direction TEXT, "
               "node_id TEXT, node_name TEXT, channel INTEGER, is_dm INTEGER, is_ai INTEGER, text TEXT)")
@@ -320,6 +328,38 @@ def db():
     _add_cols(c, "msg_log", [("reply_to_id", "INTEGER"), ("is_reaction", "INTEGER")])
     c.execute("CREATE INDEX IF NOT EXISTS idx_msg_log_reply_to ON msg_log(reply_to_id)")
     return c
+
+def load_ai_channels():
+    """Load the persisted bot-TX channels, retaining the env default on failure."""
+    global ai_channels
+    try:
+        with db() as c:
+            row = c.execute("SELECT value FROM settings WHERE key='ai_channels'").fetchone()
+        if row is not None:
+            value = json.loads(row[0])
+            if not isinstance(value, list) or any(
+                    isinstance(ch, bool) or not isinstance(ch, int) for ch in value):
+                raise ValueError("ai_channels setting must be a JSON int list")
+            ai_channels = set(value) & ALLOWED
+    except Exception as e:
+        log("ai_channels load failed: {}".format(e))
+    return sorted(ai_channels)
+
+def set_ai_channel(ch, enabled):
+    """Persist one bot-TX toggle, then atomically publish the replacement set."""
+    global ai_channels
+    next_set = set(ai_channels)
+    if enabled:
+        next_set.add(ch)
+    else:
+        next_set.discard(ch)
+    next_set &= ALLOWED
+    value = sorted(next_set)
+    with db() as c:
+        c.execute("INSERT INTO settings(key, value) VALUES('ai_channels', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
+    ai_channels = next_set
+    return value
 
 def log_traffic(direction, node_id, node_name, channel, is_dm, is_ai, text, mesh_id=None, ack_state=None,
                 reply_to_id=None, is_reaction=None):
@@ -1240,6 +1280,9 @@ class SendHandler(BaseHTTPRequestHandler):
         pass  # our log() covers sends; suppress per-request noise
 
     def do_GET(self):
+        if self.path == "/api/ai_channels":
+            return self._reply(200, {"ai_channels": sorted(ai_channels),
+                                     "allowed_channels": sorted(ALLOWED)})
         if self.path != "/api/health":
             return self._reply(404, {"error": "not found"})
         node, node_info_ok = None, True
@@ -1255,6 +1298,8 @@ class SendHandler(BaseHTTPRequestHandler):
                           "ack_orphans": ack_orphans, "ack_db_errors": ack_db_errors,
                           "sends_without_id": sends_without_id,
                           "qdrant_kept_by_collection": dict(qdrant_kept_by_collection),
+                          "ai_channels": sorted(ai_channels),
+                          "allowed_channels": sorted(ALLOWED),
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -1262,7 +1307,7 @@ class SendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/traceroute":
             return self._traceroute()
-        if self.path != "/api/send":
+        if self.path not in ("/api/send", "/api/ai_channels"):
             return self._reply(404, {"error": "not found"})
         if not SEND_TOKEN or not hmac.compare_digest(self.headers.get("X-Send-Token") or "", SEND_TOKEN):
             return self._reply(401, {"error": "unauthorized"})
@@ -1276,6 +1321,18 @@ class SendHandler(BaseHTTPRequestHandler):
         except Exception as e:
             log("sendapi bad request: {}".format(e))
             return self._reply(400, {"error": "invalid JSON"})
+        if self.path == "/api/ai_channels":
+            ch = data.get("channel")
+            enabled = data.get("enabled")
+            if isinstance(ch, bool) or not isinstance(ch, int):
+                return self._reply(400, {"error": "channel must be an integer"})
+            if not 0 <= ch <= 7:
+                return self._reply(400, {"error": "channel out of range"})
+            if not isinstance(enabled, bool):
+                return self._reply(400, {"error": "enabled must be a boolean"})
+            if enabled and ch not in ALLOWED:
+                return self._reply(400, {"error": "channel not allowed"})
+            return self._reply(200, {"ok": True, "ai_channels": set_ai_channel(ch, enabled)})
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             return self._reply(400, {"error": "text required"})
@@ -1839,7 +1896,7 @@ def on_receive(packet=None, interface=None):
                     schedule_radio_check_send(lambda: _send_and_log(
                         lambda: interface.sendText(rc, destinationId=sender, wantAck=True, replyId=mesh_id),
                         sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
-                elif (RADIO_CHECK_CHANNEL and ch in ALLOWED
+                elif (RADIO_CHECK_CHANNEL and ch in ai_channels
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
                     schedule_radio_check_send(lambda: _send_and_log(
                         lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
@@ -1854,7 +1911,7 @@ def on_receive(packet=None, interface=None):
                 lambda: interface.sendText(c, destinationId=sender, wantAck=True, replyId=rid),
                 sender, node_name, ch, True, True, c, reply_to_id=rid)
         else:
-            if ch not in ALLOWED:
+            if ch not in ai_channels:
                 return
             # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
             # firmware retransmits if nobody is heard repeating it.
@@ -2091,10 +2148,11 @@ def main():
     global iface, my_num
     if "--selftest" in sys.argv:
         return selftest()
+    load_ai_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v23 starting (net_backup={}): {} model={} api={} prefix={} channels={} db={}".format(
+    log("mesh-ai-bridge v24 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
         "on" if NET_BACKUP else "off",
-        link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), MEM_DB))
+        link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels), MEM_DB))
     load_books()
     pub.subscribe(on_receive, "meshtastic.receive")
     pub.subscribe(on_telemetry, "meshtastic.receive.telemetry")   # v7: capture weather telemetry
