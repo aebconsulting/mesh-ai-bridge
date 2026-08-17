@@ -132,5 +132,5 @@ def test_health_exposes_mm_cache():
     assert '"mm_online_ts": _mm_online_cache["ts"] or None' in SRC
 
 
-def test_banner_is_v24():
-    assert 'log("mesh-ai-bridge v24 starting' in SRC
+def test_banner_is_v25():
+    assert 'log("mesh-ai-bridge v25 starting' in SRC

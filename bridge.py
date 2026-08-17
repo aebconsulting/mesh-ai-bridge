@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v24 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v25 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v25 replaces regex-triggered live-data injection with one round of native Ollama
+tool calling for weather and web search, advertised only while NET_BACKUP is online.
+It also ranks geocoder results so ambiguous county and city names resolve visibly.
 
 v24 replaces the v23 startup line ("mesh-ai-bridge v23 starting") and the
 channel-pong guard "RADIO_CHECK_CHANNEL and ch in ALLOWED" with a persisted,
@@ -536,8 +540,9 @@ _WMO = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
         71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow", 80: "rain showers",
         81: "rain showers", 82: "violent rain showers", 85: "snow showers", 86: "snow showers",
         95: "thunderstorm", 96: "thunderstorm w/ hail", 99: "thunderstorm w/ hail"}
-_LIVE_WX_RE = re.compile(r"\b(weather|forecast|temperature|temp|rain(ing)?|wind(y)?|storm|hurricane"
-                         r"|humidity|heat index|hot out|cold out|uv|barometer)\b", re.I)
+_US_STATE_ABBR = dict(zip(
+    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming|District of Columbia".split("|"),
+    "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC".split("|")))
 
 def _net_online():
     """Cached internet probe. One tiny request answers 'are we online?' for NET_PROBE_TTL_S,
@@ -555,18 +560,6 @@ def _net_online():
     _net_verdict = (time.time(), online)
     log("net_backup: probe -> {}".format("online" if online else "offline"))
     return online
-
-def _extract_place(query):
-    """Pull a location out of the query: a US zip wins, then 'in/for/at/near <place>',
-    then NET_DEFAULT_PLACE. Returns '' if nothing to go on."""
-    z = re.search(r"\b(\d{5})\b", query)
-    if z:
-        return z.group(1)
-    m = re.search(r"\b(?:in|for|at|near)\s+([A-Za-z][A-Za-z .'\-]{2,40}?)"
-                  r"(?:[?.!,]|\s+(?:today|tonight|tomorrow|now|right|this|next)\b|$)", query)
-    if m:
-        return m.group(1).strip()
-    return ""   # nothing explicit; caller falls back to GPS, then NET_DEFAULT_PLACE
 
 def _node_latlon(node_id):
     """GPS position for a node from the 60s node snapshot; None if it has no fix."""
@@ -613,27 +606,54 @@ def _geocode(place):
             out = (float(p["latitude"]), float(p["longitude"]),
                    "{}, {} {}".format(p["place name"], p["state abbreviation"], place))
         else:
+            search_name = re.sub(r"\s+(?:county|parish|borough)\s*$", "", place,
+                                 flags=re.I).strip()
             j = requests.get("https://geocoding-api.open-meteo.com/v1/search",
-                             params={"name": place, "count": 1}, timeout=NET_TIMEOUT_S).json()
-            r = (j.get("results") or [None])[0]
-            if not r:
+                             params={"name": search_name, "count": 10},
+                             timeout=NET_TIMEOUT_S).json()
+            results = j.get("results") or []
+            if not results:
                 return None
+            def score(candidate):
+                value = 1000 if str(candidate.get("name") or "").lower() == search_name.lower() else 0
+                population = candidate.get("population")
+                if population is None:
+                    value -= 50
+                else:
+                    try:
+                        value += min(float(population), 500000) / 1000
+                    except (TypeError, ValueError):
+                        value -= 50
+                feature_code = str(candidate.get("feature_code") or "")
+                if feature_code.startswith("PPLA"):
+                    value += 300
+                elif feature_code.startswith("PPL"):
+                    value += 10
+                return value
+            r = max(results, key=score)
+            name = str(r.get("name") or "")
+            state_name = r.get("admin1")
+            state = r.get("admin1_code") or _US_STATE_ABBR.get(state_name, state_name)
+            admin2 = str(r.get("admin2") or "")
+            admin2_base = re.sub(r"\s+(?:county|parish|borough)\s*$", "", admin2,
+                                 flags=re.I).strip()
+            if (admin2_base and search_name.lower() == admin2_base.lower()
+                    and search_name.lower() != name.lower()):
+                label = "{} County, {}".format(admin2_base, state) if state else "{} County".format(admin2_base)
+            else:
+                label = ", ".join(x for x in (name, state, r.get("country_code")) if x)
             out = (r["latitude"], r["longitude"],
-                   ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country_code")) if x))
+                   label)
         _geo_cache[place] = out
         return out
     except Exception as e:
         log("net_backup: geocode '{}' failed: {}".format(place, e))
         return None
 
-def live_weather_context(query, sender=None):
-    """v8: real current conditions + today's outlook from the internet, when (a) the feature is
-    on, (b) the query looks weather/live-shaped, (c) the box is actually online. Location:
-    explicit place in the query, else the asking node's GPS, else the bridge node's own GPS,
-    else NET_DEFAULT_PLACE. Returns '' in every other case so offline behavior matches v7."""
-    if not NET_BACKUP or not _LIVE_WX_RE.search(query):
-        return ""
-    place = _extract_place(query)
+def get_weather(place=None, sender=None):
+    """Return current conditions and today's outlook for a named place or the asking node.
+    An omitted place resolves through sender GPS, bridge GPS, then NET_DEFAULT_PLACE."""
+    place = str(place).strip() if place else ""
     lat = lon = name = None
     if not place:
         pos = _node_latlon(sender) or _node_latlon("!%08x" % my_num if my_num else None)
@@ -643,8 +663,6 @@ def live_weather_context(query, sender=None):
             place = NET_DEFAULT_PLACE
         else:
             return ""
-    if not _net_online():
-        return ""
     if place:
         loc = _geocode(place)
         if not loc:
@@ -684,28 +702,19 @@ def live_weather_context(query, sender=None):
         log("net_backup: forecast fetch for '{}' failed: {}".format(place, e))
         return ""
 
-_LIVE_SEARCH_RE = re.compile(r"\b(news|latest|current(ly)?|today|tonight|breaking|headline"
-                             r"|price|stock|crypto|bitcoin|market|score|game|won|election"
-                             r"|update on|status of|traffic|open (now|today)|hours|schedule"
-                             r"|recall|outage|closure)\b", re.I)
 _search_cache = {}
 
-def live_search_context(query):
-    """v8: general live-data backup - web metasearch via the local SearXNG instance, when online.
-    An explicit 'search ...' / 'look up ...' always searches; otherwise only live-data-shaped
-    queries do. Returns '' offline or on no-match so offline behavior is unchanged."""
-    if not NET_BACKUP or not SEARX_URL:
+def web_search(query):
+    """Return cached live SearXNG snippets for query, or '' when unavailable/empty."""
+    if not SEARX_URL:
         return ""
-    m = re.match(r"(?:search|look ?up|google)\s*(?:for|:)?\s+(.{3,})", query, re.I)
-    if not m and not _LIVE_SEARCH_RE.search(query):
+    q = str(query or "").strip()
+    if not q:
         return ""
-    q = (m.group(1) if m else query).strip()
     key = q.lower()
     cached = _search_cache.get(key)
     if cached and time.time() - cached[0] < NET_CACHE_TTL_S:
         return cached[1]
-    if not _net_online():
-        return ""
     try:
         t0 = time.time()
         j = requests.get(SEARX_URL.rstrip("/") + "/search", params={"q": q, "format": "json"},
@@ -763,23 +772,13 @@ def build_messages(sender, query, is_dm=False):
     wx = weather_context()   # v7: real current conditions from mesh sensor nodes (offline)
     if wx:
         sys_parts.append(wx)
-    # v8: internet-backed live data, only when online - structured weather plus general web
-    # search; a query like "news about the hurricane" legitimately gets both.
-    lw = " ".join(x for x in (live_weather_context(query, sender), live_search_context(query)) if x)
     facts = get_facts()
     if facts:
         sys_parts.append("Known facts (remembered from prior conversations):")
         sys_parts += ["- [{}] {}".format(s, t) for s, t in facts]
     msgs = [{"role": "system", "content": "\n".join(sys_parts)}]
     msgs += get_history(sender)
-    # v8: the live-data line rides WITH the user turn, not the system prompt. A sender whose
-    # recent history is full of honest "no live data" replies otherwise pattern-matches their
-    # own past answers over a system-prompt fact (observed: qwen3-30b parroted old refusals).
-    if lw:
-        msgs.append({"role": "user", "content":
-                     "[{} Any earlier replies claiming no live data are outdated.]\n{}".format(lw, query)})
-    else:
-        msgs.append({"role": "user", "content": query})
+    msgs.append({"role": "user", "content": query})
     return msgs
 
 # ---------- offline library retrieval (v6/2b-i: qdrant semantic search, replaces cross-encoder) ----------
@@ -1069,7 +1068,44 @@ def library_context(query):
     return "\n".join(parts)
 
 # ---------- llm ----------
-def ask_llm(messages):
+_LLM_TOOLS = [
+    {"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Current weather and today's outlook. Call for ANY weather question. OMIT place to use the asking radio's own GPS location - the bridge resolves it. Only pass place when the user names a different location.",
+        "parameters": {"type": "object", "properties": {
+            "place": {"type": "string", "description": "Optional city, county or US zip. Omit to use the user's location."}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "web_search",
+        "description": "Search the live web for current events, prices, scores, schedules.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string"}}, "required": ["query"]}}},
+]
+
+def _execute_tool_call(call, sender=None):
+    """Execute one Ollama tool call and always return a tool-result message."""
+    function = call.get("function") or {}
+    name = function.get("name") or ""
+    arguments = function.get("arguments") or {}
+    try:
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError("tool arguments must be an object")
+        if name == "get_weather":
+            result = get_weather(arguments.get("place"), sender=sender)
+        elif name == "web_search":
+            result = web_search(arguments.get("query"))
+        else:
+            raise ValueError("unknown tool '{}'".format(name or "<missing>"))
+        if not result or not str(result).strip():
+            raise ValueError("tool returned no data")
+        content = str(result)
+    except Exception as e:
+        content = json.dumps({"error": str(e) or type(e).__name__})
+    return {"role": "tool", "content": content, "tool_name": name}
+
+def ask_llm(messages, sender=None):
     if LLM_API == "ollama":
         # Native /api/chat honors think + options.num_ctx (the /v1 path drops both). Strip a
         # trailing /v1 so the same LLM_BASE_URL works whichever mode is selected.
@@ -1079,11 +1115,27 @@ def ask_llm(messages):
         opts = {"num_predict": MAX_TOKENS}
         if LLM_NUM_CTX > 0:
             opts["num_ctx"] = LLM_NUM_CTX
-        r = requests.post(base + "/api/chat", json={
+        body = {
             "model": MODEL, "messages": messages, "stream": False,
-            "think": LLM_THINK, "options": opts}, timeout=TIMEOUT)
+            "think": LLM_THINK, "options": opts}
+        if globals().get("NET_BACKUP", False) and _net_online():
+            body["tools"] = _LLM_TOOLS
+        r = requests.post(base + "/api/chat", json=body, timeout=TIMEOUT)
         r.raise_for_status()
-        out = r.json()["message"]["content"]
+        message = r.json()["message"]
+        tool_calls = message.get("tool_calls") or []
+        if tool_calls:
+            followup = list(messages)
+            followup.append(message)
+            followup.extend(_execute_tool_call(call, sender=sender) for call in tool_calls)
+            body = {
+                "model": MODEL, "messages": followup, "stream": False,
+                "think": LLM_THINK, "options": opts}
+            r = requests.post(base + "/api/chat", json=body, timeout=TIMEOUT)
+            r.raise_for_status()
+            out = r.json()["message"]["content"]
+        else:
+            out = message["content"]
     else:
         r = requests.post(LLM_BASE + "/chat/completions", json={
             "model": MODEL, "max_tokens": MAX_TOKENS, "messages": messages}, timeout=TIMEOUT)
@@ -1538,7 +1590,7 @@ def handle_query(sender, ch, query, send, is_dm=False):
             log("forget by {}: {} ({} rows)".format(sender, repr(arg), n))
         return
     try:
-        reply = ask_llm(build_messages(sender, query, is_dm))
+        reply = ask_llm(build_messages(sender, query, is_dm), sender=sender)
     except Exception as e:
         log("LLM unreachable, dropping message: {}".format(e))
         return
@@ -2150,7 +2202,7 @@ def main():
         return selftest()
     load_ai_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v24 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
+    log("mesh-ai-bridge v25 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
         "on" if NET_BACKUP else "off",
         link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels), MEM_DB))
     load_books()

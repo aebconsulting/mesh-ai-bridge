@@ -137,8 +137,8 @@ def test_channel_gates_are_ai_channels_only_and_dm_paths_remain_ungated():
     assert "ch not in ALLOWED" not in on_receive
 
 
-def test_health_and_banner_expose_v24_state():
+def test_health_and_banner_expose_v25_state():
     assert '"ai_channels": sorted(ai_channels)' in SRC
     assert '"allowed_channels": sorted(ALLOWED)' in SRC
-    assert 'mesh-ai-bridge v24 starting' in SRC
+    assert 'mesh-ai-bridge v25 starting' in SRC
     assert "channels={} ai={} db={}" in SRC
