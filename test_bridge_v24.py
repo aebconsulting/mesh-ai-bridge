@@ -48,7 +48,9 @@ def _env_values(allowed, ai_value):
 
 
 def test_env_default_and_parse():
-    assert _env_values("0,1,2", None)[1] == {0, 1, 2}
+    # v29: unset AI_CHANNELS enables NOTHING. Channels are opt-in, and this same default
+    # is the fallback when the settings read fails - so the failure mode is silence.
+    assert _env_values("0,1,2", None)[1] == set()
     assert _env_values("0,1,2", "0")[1] == {0}
     assert _env_values("0,1,2", "0,, 2,7,")[1] == {0, 2}
 
@@ -137,8 +139,8 @@ def test_channel_gates_are_ai_channels_only_and_dm_paths_remain_ungated():
     assert "ch not in ALLOWED" not in on_receive
 
 
-def test_health_and_banner_expose_v25_state():
+def test_health_and_banner_expose_v29_state():
     assert '"ai_channels": sorted(ai_channels)' in SRC
     assert '"allowed_channels": sorted(ALLOWED)' in SRC
-    assert 'mesh-ai-bridge v25 starting' in SRC
-    assert "channels={} ai={} db={}" in SRC
+    assert 'mesh-ai-bridge v29 starting' in SRC
+    assert "channels={} ai={} tapbacks={} db={}" in SRC   # v27 extended the banner

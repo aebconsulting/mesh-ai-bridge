@@ -738,6 +738,9 @@ def test_on_receive_enqueues_and_dedupes_before_ratelimit():
     orig_wq = bridge.work_q
     orig_my_num = bridge.my_num
     orig_log = bridge.log
+    orig_ai = set(bridge.ai_channels)
+    # v29 made channels opt-in, so this must be stated rather than inherited from a default
+    bridge.ai_channels = {0}
     bridge.work_q = queue.Queue(maxsize=100)
     bridge._seen_ids.clear()
     bridge.recent.clear(); bridge.last_by_node.clear()
@@ -767,6 +770,7 @@ def test_on_receive_enqueues_and_dedupes_before_ratelimit():
         bridge.work_q = orig_wq
         bridge.my_num = orig_my_num
         bridge.log = orig_log
+        bridge.ai_channels = orig_ai
         bridge._seen_ids.clear()
         bridge.recent.clear(); bridge.last_by_node.clear()
 

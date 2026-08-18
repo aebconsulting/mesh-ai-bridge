@@ -130,10 +130,13 @@ def test_schedule_uses_configured_delay_when_unspecified():
 # ---- wiring pins ----
 
 def test_all_three_reply_paths_are_held():
-    # 1 def + 3 call sites: bare-ping DM, bare-ping channel, "@ai ping" query form
-    assert SRC.count("schedule_radio_check_send(") >= 4
-    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 2
+    # v26 shape - 1 def + 5 call sites: bare-ping DM, bare-ping channel (the DM'd ACK),
+    # bare-ping channel under CHANNEL_REPLY_DM=0 (v24 broadcast fallback), "@ai ping"
+    # query form, and the channel tapback. Every reply the radio thread triggers is held.
+    assert SRC.count("schedule_radio_check_send(") >= 6
+    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 3
     assert "schedule_radio_check_send(lambda: send(rc))" in SRC
+    assert "return schedule_radio_check_send(_tx)" in SRC
 
 
 def test_env_knob_defaults_pinned():

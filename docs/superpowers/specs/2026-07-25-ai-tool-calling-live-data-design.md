@@ -1,7 +1,7 @@
 # @ai v21 — tool-calling live data
 
 **Date:** 2026-07-25
-**Status:** IMPLEMENTED as bridge **v25** (commit ce1ce0a, 2026-08-17, 226 tests) — **NOT LIVE**. Deployed as image `:v17` + SYSTEM_PROMPT tools clause 2026-08-17 15:52Z and ROLLED BACK 15:59Z to `:v16` + prior prompt. Two blockers, measured live in the container: (1) under the FULL `build_messages` context (library chunks + v7 sensor weather line + facts + hard-limit) the brain calls the tool only ~1/4 — with the sensor line present it answers from the sensor reading 0/4; bare-prompt probe was 27/27, so it is a context-interaction problem, not a capability problem; (2) aibox Ollama (8GB) CUDA-OOMs on these longer requests (3 crashes in 5 min) — fix = `OLLAMA_KV_CACHE_TYPE=q8_0` in the ollama systemd override (Aaron sudo), then re-measure with a Ringer bakeoff (n>=8/variant: sensor line dropped-when-online vs annotated; library suppressed on tool-shaped turns) before redeploying as `:v18`. Rollback artifacts on aibox: `~/SYSTEM_PROMPT.bak-20260817-155224`, `~/rollback_bridge_v17.py`, `~/deploy_bridge_v17.py`, prompt `~/system_prompt_v25.txt`.
+**Status:** design approved, not yet implemented
 **Supersedes:** the v8 `NET_BACKUP` regex-gated context injection
 **Rollback target:** bridge image `:v13` (bridge.py v20)
 

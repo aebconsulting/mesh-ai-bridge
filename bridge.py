@@ -1,9 +1,25 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v25 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v29 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
 
-v25 replaces regex-triggered live-data injection with one round of native Ollama
-tool calling for weather and web search, advertised only while NET_BACKUP is online.
-It also ranks geocoder results so ambiguous county and city names resolve visibly.
+v29 makes channel participation OPT-IN: with AI_CHANNELS / TAPBACK_CHANNELS unset the
+bridge answers and acks on NO channel (it previously defaulted to every allowed one),
+and a failed settings read now fails closed rather than open. DMs are always answered.
+
+v28 makes the channel tapback PER-CHANNEL (persisted `tapback_channels` setting,
+GET/POST /api/tapbacks taking {channel, enabled}, reported in /api/health and the
+banner), so the public ack can be on for a community channel and off for a private
+one. v27's single global `tapbacks` boolean is migrated on first load. Env
+TAPBACK_CHANNELS supplies only the default; a stored row wins.
+
+v26 makes the bot a good citizen on shared channels, per Florida Mesh's bot rules
+(areyoumeshingwith.us/docs/general/bots-and-automation): a query heard on a CHANNEL is
+answered by DIRECT MESSAGE to the asker, and the channel receives only a tapback
+threaded to their message ("use tapbacks ... it acknowledges without a second message").
+Radio checks follow the same shape - the signal report is for the pinger alone. Messages
+from nodes advertising themselves as bots are logged but never answered on-channel
+("answers other bots wastes it and creates noise"). DMs are unchanged. Kill switch:
+CHANNEL_REPLY_DM=0 restores v24 broadcast behavior; SKIP_BOT_SENDERS=0 re-enables
+answering other bots.
 
 v24 replaces the v23 startup line ("mesh-ai-bridge v23 starting") and the
 channel-pong guard "RADIO_CHECK_CHANNEL and ch in ALLOWED" with a persisted,
@@ -145,7 +161,13 @@ MODEL = os.environ.get("LLM_MODEL", "deepseek-r1:8b")
 PREFIX = os.environ.get("TRIGGER_PREFIX", "@ai").lower()
 ALLOWED = {int(c) for c in os.environ.get("ALLOWED_CHANNELS", "0").split(",") if c.strip() != ""}
 _ai_env = os.environ.get("AI_CHANNELS", "").strip()
-AI_DEFAULT = ({int(c) for c in _ai_env.split(",") if c.strip() != ""} & ALLOWED) if _ai_env else set(ALLOWED)
+# v29: channels are OPT-IN. An unset/empty AI_CHANNELS enables NOTHING (it used to mean
+# "every allowed channel"). Two reasons: the mesh's own bot conventions ask automation to
+# start small rather than claim every channel, and load_ai_channels() falls back to this
+# default whenever the settings read fails -- so an empty default makes a DB hiccup fail
+# CLOSED (bot stays quiet) instead of open (bot starts answering four channels, one of
+# them statewide). DMs are unaffected; they are always answered.
+AI_DEFAULT = {int(c) for c in _ai_env.split(",") if c.strip() != ""} & ALLOWED
 ai_channels = set(AI_DEFAULT)
 CHUNK = int(os.environ.get("CHUNK_BYTES", "190"))
 MAX_CHUNKS = int(os.environ.get("MAX_REPLY_CHUNKS", "2"))          # channel replies: shared airtime, stay lean
@@ -365,6 +387,61 @@ def set_ai_channel(ch, enabled):
     ai_channels = next_set
     return value
 
+# v28: tapbacks are PER-CHANNEL, same shape as ai_channels -- env supplies the
+# default, a persisted DB row wins, and the set is always intersected with ALLOWED.
+# v27 stored a single global boolean under 'tapbacks'; that row is migrated on first
+# load (true -> every allowed channel, false -> none) so an operator's existing
+# choice survives the upgrade instead of silently resetting.
+_tb_env = os.environ.get("TAPBACK_CHANNELS", "").strip()
+# v29: opt-in for the same reasons as AI_DEFAULT above -- unset enables nothing, and a
+# failed settings read leaves the bridge silent on every channel rather than acking four.
+TAPBACK_DEFAULT = {int(c) for c in _tb_env.split(",") if c.strip() != ""} & ALLOWED
+tapback_channels = set(TAPBACK_DEFAULT)
+
+
+def load_tapback_channels():
+    """Load the persisted tapback channels, retaining the env default on failure."""
+    global tapback_channels
+    try:
+        with db() as c:
+            row = c.execute("SELECT value FROM settings WHERE key='tapback_channels'").fetchone()
+            legacy = None
+            if row is None:
+                legacy = c.execute("SELECT value FROM settings WHERE key='tapbacks'").fetchone()
+        if row is not None:
+            value = json.loads(row[0])
+            if not isinstance(value, list) or any(
+                    isinstance(ch, bool) or not isinstance(ch, int) for ch in value):
+                raise ValueError("tapback_channels setting must be a JSON int list")
+            tapback_channels = set(value) & ALLOWED
+        elif legacy is not None:
+            # v29: v27's single global flag cannot express per-channel intent, and turning a
+            # channel on is never implicit. Migrate to NOTHING and let the operator opt in.
+            tapback_channels = set()
+            log("v27 global tapbacks row found; starting OFF on every channel - "
+                "re-enable per channel in the gear menu")
+    except Exception as e:
+        log("tapback_channels load failed: {}".format(e))
+    return sorted(tapback_channels)
+
+
+def set_tapback_channel(ch, enabled):
+    """Persist one tapback toggle, then atomically publish the replacement set."""
+    global tapback_channels
+    next_set = set(tapback_channels)
+    if enabled:
+        next_set.add(ch)
+    else:
+        next_set.discard(ch)
+    next_set &= ALLOWED
+    value = sorted(next_set)
+    with db() as c:
+        c.execute("INSERT INTO settings(key, value) VALUES('tapback_channels', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
+    tapback_channels = next_set
+    return value
+
+
 def log_traffic(direction, node_id, node_name, channel, is_dm, is_ai, text, mesh_id=None, ack_state=None,
                 reply_to_id=None, is_reaction=None):
     try:
@@ -540,9 +617,8 @@ _WMO = {0: "clear", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
         71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow", 80: "rain showers",
         81: "rain showers", 82: "violent rain showers", 85: "snow showers", 86: "snow showers",
         95: "thunderstorm", 96: "thunderstorm w/ hail", 99: "thunderstorm w/ hail"}
-_US_STATE_ABBR = dict(zip(
-    "Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|New Hampshire|New Jersey|New Mexico|New York|North Carolina|North Dakota|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode Island|South Carolina|South Dakota|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West Virginia|Wisconsin|Wyoming|District of Columbia".split("|"),
-    "AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC".split("|")))
+_LIVE_WX_RE = re.compile(r"\b(weather|forecast|temperature|temp|rain(ing)?|wind(y)?|storm|hurricane"
+                         r"|humidity|heat index|hot out|cold out|uv|barometer)\b", re.I)
 
 def _net_online():
     """Cached internet probe. One tiny request answers 'are we online?' for NET_PROBE_TTL_S,
@@ -560,6 +636,18 @@ def _net_online():
     _net_verdict = (time.time(), online)
     log("net_backup: probe -> {}".format("online" if online else "offline"))
     return online
+
+def _extract_place(query):
+    """Pull a location out of the query: a US zip wins, then 'in/for/at/near <place>',
+    then NET_DEFAULT_PLACE. Returns '' if nothing to go on."""
+    z = re.search(r"\b(\d{5})\b", query)
+    if z:
+        return z.group(1)
+    m = re.search(r"\b(?:in|for|at|near)\s+([A-Za-z][A-Za-z .'\-]{2,40}?)"
+                  r"(?:[?.!,]|\s+(?:today|tonight|tomorrow|now|right|this|next)\b|$)", query)
+    if m:
+        return m.group(1).strip()
+    return ""   # nothing explicit; caller falls back to GPS, then NET_DEFAULT_PLACE
 
 def _node_latlon(node_id):
     """GPS position for a node from the 60s node snapshot; None if it has no fix."""
@@ -606,54 +694,27 @@ def _geocode(place):
             out = (float(p["latitude"]), float(p["longitude"]),
                    "{}, {} {}".format(p["place name"], p["state abbreviation"], place))
         else:
-            search_name = re.sub(r"\s+(?:county|parish|borough)\s*$", "", place,
-                                 flags=re.I).strip()
             j = requests.get("https://geocoding-api.open-meteo.com/v1/search",
-                             params={"name": search_name, "count": 10},
-                             timeout=NET_TIMEOUT_S).json()
-            results = j.get("results") or []
-            if not results:
+                             params={"name": place, "count": 1}, timeout=NET_TIMEOUT_S).json()
+            r = (j.get("results") or [None])[0]
+            if not r:
                 return None
-            def score(candidate):
-                value = 1000 if str(candidate.get("name") or "").lower() == search_name.lower() else 0
-                population = candidate.get("population")
-                if population is None:
-                    value -= 50
-                else:
-                    try:
-                        value += min(float(population), 500000) / 1000
-                    except (TypeError, ValueError):
-                        value -= 50
-                feature_code = str(candidate.get("feature_code") or "")
-                if feature_code.startswith("PPLA"):
-                    value += 300
-                elif feature_code.startswith("PPL"):
-                    value += 10
-                return value
-            r = max(results, key=score)
-            name = str(r.get("name") or "")
-            state_name = r.get("admin1")
-            state = r.get("admin1_code") or _US_STATE_ABBR.get(state_name, state_name)
-            admin2 = str(r.get("admin2") or "")
-            admin2_base = re.sub(r"\s+(?:county|parish|borough)\s*$", "", admin2,
-                                 flags=re.I).strip()
-            if (admin2_base and search_name.lower() == admin2_base.lower()
-                    and search_name.lower() != name.lower()):
-                label = "{} County, {}".format(admin2_base, state) if state else "{} County".format(admin2_base)
-            else:
-                label = ", ".join(x for x in (name, state, r.get("country_code")) if x)
             out = (r["latitude"], r["longitude"],
-                   label)
+                   ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country_code")) if x))
         _geo_cache[place] = out
         return out
     except Exception as e:
         log("net_backup: geocode '{}' failed: {}".format(place, e))
         return None
 
-def get_weather(place=None, sender=None):
-    """Return current conditions and today's outlook for a named place or the asking node.
-    An omitted place resolves through sender GPS, bridge GPS, then NET_DEFAULT_PLACE."""
-    place = str(place).strip() if place else ""
+def live_weather_context(query, sender=None):
+    """v8: real current conditions + today's outlook from the internet, when (a) the feature is
+    on, (b) the query looks weather/live-shaped, (c) the box is actually online. Location:
+    explicit place in the query, else the asking node's GPS, else the bridge node's own GPS,
+    else NET_DEFAULT_PLACE. Returns '' in every other case so offline behavior matches v7."""
+    if not NET_BACKUP or not _LIVE_WX_RE.search(query):
+        return ""
+    place = _extract_place(query)
     lat = lon = name = None
     if not place:
         pos = _node_latlon(sender) or _node_latlon("!%08x" % my_num if my_num else None)
@@ -663,6 +724,8 @@ def get_weather(place=None, sender=None):
             place = NET_DEFAULT_PLACE
         else:
             return ""
+    if not _net_online():
+        return ""
     if place:
         loc = _geocode(place)
         if not loc:
@@ -702,19 +765,28 @@ def get_weather(place=None, sender=None):
         log("net_backup: forecast fetch for '{}' failed: {}".format(place, e))
         return ""
 
+_LIVE_SEARCH_RE = re.compile(r"\b(news|latest|current(ly)?|today|tonight|breaking|headline"
+                             r"|price|stock|crypto|bitcoin|market|score|game|won|election"
+                             r"|update on|status of|traffic|open (now|today)|hours|schedule"
+                             r"|recall|outage|closure)\b", re.I)
 _search_cache = {}
 
-def web_search(query):
-    """Return cached live SearXNG snippets for query, or '' when unavailable/empty."""
-    if not SEARX_URL:
+def live_search_context(query):
+    """v8: general live-data backup - web metasearch via the local SearXNG instance, when online.
+    An explicit 'search ...' / 'look up ...' always searches; otherwise only live-data-shaped
+    queries do. Returns '' offline or on no-match so offline behavior is unchanged."""
+    if not NET_BACKUP or not SEARX_URL:
         return ""
-    q = str(query or "").strip()
-    if not q:
+    m = re.match(r"(?:search|look ?up|google)\s*(?:for|:)?\s+(.{3,})", query, re.I)
+    if not m and not _LIVE_SEARCH_RE.search(query):
         return ""
+    q = (m.group(1) if m else query).strip()
     key = q.lower()
     cached = _search_cache.get(key)
     if cached and time.time() - cached[0] < NET_CACHE_TTL_S:
         return cached[1]
+    if not _net_online():
+        return ""
     try:
         t0 = time.time()
         j = requests.get(SEARX_URL.rstrip("/") + "/search", params={"q": q, "format": "json"},
@@ -772,13 +844,23 @@ def build_messages(sender, query, is_dm=False):
     wx = weather_context()   # v7: real current conditions from mesh sensor nodes (offline)
     if wx:
         sys_parts.append(wx)
+    # v8: internet-backed live data, only when online - structured weather plus general web
+    # search; a query like "news about the hurricane" legitimately gets both.
+    lw = " ".join(x for x in (live_weather_context(query, sender), live_search_context(query)) if x)
     facts = get_facts()
     if facts:
         sys_parts.append("Known facts (remembered from prior conversations):")
         sys_parts += ["- [{}] {}".format(s, t) for s, t in facts]
     msgs = [{"role": "system", "content": "\n".join(sys_parts)}]
     msgs += get_history(sender)
-    msgs.append({"role": "user", "content": query})
+    # v8: the live-data line rides WITH the user turn, not the system prompt. A sender whose
+    # recent history is full of honest "no live data" replies otherwise pattern-matches their
+    # own past answers over a system-prompt fact (observed: qwen3-30b parroted old refusals).
+    if lw:
+        msgs.append({"role": "user", "content":
+                     "[{} Any earlier replies claiming no live data are outdated.]\n{}".format(lw, query)})
+    else:
+        msgs.append({"role": "user", "content": query})
     return msgs
 
 # ---------- offline library retrieval (v6/2b-i: qdrant semantic search, replaces cross-encoder) ----------
@@ -1068,44 +1150,7 @@ def library_context(query):
     return "\n".join(parts)
 
 # ---------- llm ----------
-_LLM_TOOLS = [
-    {"type": "function", "function": {
-        "name": "get_weather",
-        "description": "Current weather and today's outlook. Call for ANY weather question. OMIT place to use the asking radio's own GPS location - the bridge resolves it. Only pass place when the user names a different location.",
-        "parameters": {"type": "object", "properties": {
-            "place": {"type": "string", "description": "Optional city, county or US zip. Omit to use the user's location."}},
-            "required": []}}},
-    {"type": "function", "function": {
-        "name": "web_search",
-        "description": "Search the live web for current events, prices, scores, schedules.",
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string"}}, "required": ["query"]}}},
-]
-
-def _execute_tool_call(call, sender=None):
-    """Execute one Ollama tool call and always return a tool-result message."""
-    function = call.get("function") or {}
-    name = function.get("name") or ""
-    arguments = function.get("arguments") or {}
-    try:
-        if isinstance(arguments, str):
-            arguments = json.loads(arguments)
-        if not isinstance(arguments, dict):
-            raise ValueError("tool arguments must be an object")
-        if name == "get_weather":
-            result = get_weather(arguments.get("place"), sender=sender)
-        elif name == "web_search":
-            result = web_search(arguments.get("query"))
-        else:
-            raise ValueError("unknown tool '{}'".format(name or "<missing>"))
-        if not result or not str(result).strip():
-            raise ValueError("tool returned no data")
-        content = str(result)
-    except Exception as e:
-        content = json.dumps({"error": str(e) or type(e).__name__})
-    return {"role": "tool", "content": content, "tool_name": name}
-
-def ask_llm(messages, sender=None):
+def ask_llm(messages):
     if LLM_API == "ollama":
         # Native /api/chat honors think + options.num_ctx (the /v1 path drops both). Strip a
         # trailing /v1 so the same LLM_BASE_URL works whichever mode is selected.
@@ -1115,27 +1160,11 @@ def ask_llm(messages, sender=None):
         opts = {"num_predict": MAX_TOKENS}
         if LLM_NUM_CTX > 0:
             opts["num_ctx"] = LLM_NUM_CTX
-        body = {
+        r = requests.post(base + "/api/chat", json={
             "model": MODEL, "messages": messages, "stream": False,
-            "think": LLM_THINK, "options": opts}
-        if globals().get("NET_BACKUP", False) and _net_online():
-            body["tools"] = _LLM_TOOLS
-        r = requests.post(base + "/api/chat", json=body, timeout=TIMEOUT)
+            "think": LLM_THINK, "options": opts}, timeout=TIMEOUT)
         r.raise_for_status()
-        message = r.json()["message"]
-        tool_calls = message.get("tool_calls") or []
-        if tool_calls:
-            followup = list(messages)
-            followup.append(message)
-            followup.extend(_execute_tool_call(call, sender=sender) for call in tool_calls)
-            body = {
-                "model": MODEL, "messages": followup, "stream": False,
-                "think": LLM_THINK, "options": opts}
-            r = requests.post(base + "/api/chat", json=body, timeout=TIMEOUT)
-            r.raise_for_status()
-            out = r.json()["message"]["content"]
-        else:
-            out = message["content"]
+        out = r.json()["message"]["content"]
     else:
         r = requests.post(LLM_BASE + "/chat/completions", json={
             "model": MODEL, "max_tokens": MAX_TOKENS, "messages": messages}, timeout=TIMEOUT)
@@ -1335,6 +1364,9 @@ class SendHandler(BaseHTTPRequestHandler):
         if self.path == "/api/ai_channels":
             return self._reply(200, {"ai_channels": sorted(ai_channels),
                                      "allowed_channels": sorted(ALLOWED)})
+        if self.path == "/api/tapbacks":
+            return self._reply(200, {"tapback_channels": sorted(tapback_channels),
+                                     "allowed_channels": sorted(ALLOWED)})
         if self.path != "/api/health":
             return self._reply(404, {"error": "not found"})
         node, node_info_ok = None, True
@@ -1352,6 +1384,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "qdrant_kept_by_collection": dict(qdrant_kept_by_collection),
                           "ai_channels": sorted(ai_channels),
                           "allowed_channels": sorted(ALLOWED),
+                          "tapback_channels": sorted(tapback_channels),
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -1359,7 +1392,7 @@ class SendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/traceroute":
             return self._traceroute()
-        if self.path not in ("/api/send", "/api/ai_channels"):
+        if self.path not in ("/api/send", "/api/ai_channels", "/api/tapbacks"):
             return self._reply(404, {"error": "not found"})
         if not SEND_TOKEN or not hmac.compare_digest(self.headers.get("X-Send-Token") or "", SEND_TOKEN):
             return self._reply(401, {"error": "unauthorized"})
@@ -1385,6 +1418,19 @@ class SendHandler(BaseHTTPRequestHandler):
             if enabled and ch not in ALLOWED:
                 return self._reply(400, {"error": "channel not allowed"})
             return self._reply(200, {"ok": True, "ai_channels": set_ai_channel(ch, enabled)})
+        if self.path == "/api/tapbacks":
+            ch = data.get("channel")
+            enabled = data.get("enabled")
+            if isinstance(ch, bool) or not isinstance(ch, int):
+                return self._reply(400, {"error": "channel must be an integer"})
+            if not 0 <= ch <= 7:
+                return self._reply(400, {"error": "channel out of range"})
+            if not isinstance(enabled, bool):
+                return self._reply(400, {"error": "enabled must be a boolean"})
+            if enabled and ch not in ALLOWED:
+                return self._reply(400, {"error": "channel not allowed"})
+            return self._reply(200, {"ok": True,
+                                     "tapback_channels": set_tapback_channel(ch, enabled)})
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             return self._reply(400, {"error": "text required"})
@@ -1590,7 +1636,7 @@ def handle_query(sender, ch, query, send, is_dm=False):
             log("forget by {}: {} ({} rows)".format(sender, repr(arg), n))
         return
     try:
-        reply = ask_llm(build_messages(sender, query, is_dm), sender=sender)
+        reply = ask_llm(build_messages(sender, query, is_dm))
     except Exception as e:
         log("LLM unreachable, dropping message: {}".format(e))
         return
@@ -1917,6 +1963,52 @@ def make_quoted_send(send_raw, quote_id):
         return send_raw(c, rid)
     return send
 
+# ---------------------------------------------------------------------------
+# v26: Florida Mesh bot etiquette
+# https://areyoumeshingwith.us/docs/general/bots-and-automation/
+#   "Reply by direct message, not the channel"
+#   "A bot answering the node that called it does not need to broadcast"
+#   "Use tapbacks where the app supports one. It acknowledges without a second message."
+# A query heard on a CHANNEL is therefore answered privately to the asker, and the
+# channel sees only a tapback threaded to their message. DMs are unchanged.
+# CHANNEL_REPLY_DM=0 restores the v24 behavior (full answer broadcast on-channel).
+# ---------------------------------------------------------------------------
+CHANNEL_REPLY_DM = os.environ.get("CHANNEL_REPLY_DM", "1").lower() in ("1", "true", "yes")
+CHANNEL_ACK_EMOJI = os.environ.get("CHANNEL_ACK_EMOJI", "👍")
+SKIP_BOT_SENDERS = os.environ.get("SKIP_BOT_SENDERS", "1").lower() in ("1", "true", "yes")
+
+
+def is_bot_name(node_name):
+    """True if a node advertises itself as automation. The guide asks operators to
+    "add the word `bot` to your node name", and warns that a bot which "answers other
+    bots wastes it and creates noise" -- so the advertised name is the signal we gate
+    on. Substring, not word-boundary: MeshBot/FL-BOT/weatherbot must all match."""
+    return "bot" in (node_name or "").lower()
+
+
+def channel_ack_tapback(interface, ch, mesh_id, sender, node_name):
+    """Public receipt for a channel query: ONE tapback threaded to the asker's message,
+    standing in for the broadcast answer we no longer send.
+
+    Rides the v22 anti-collision hold on a Timer for two reasons: on_receive is the
+    meshtastic pubsub thread (an inline TX stalls every later packet, including ack
+    correlation), and an instant tapback lands in the same rebroadcast flood that the
+    terse pong was moved out of. Never fatal -- if the tapback fails the DM still goes."""
+    if ch not in tapback_channels or not mesh_id:
+        return None
+
+    def _tx():
+        try:
+            _send_and_log(
+                lambda: _send_tapback(interface, CHANNEL_ACK_EMOJI, mesh_id, channelIndex=ch),
+                sender, node_name, ch, False, True, CHANNEL_ACK_EMOJI,
+                reply_to_id=mesh_id, is_reaction=1)
+        except Exception as e:
+            log("channel ack tapback failed: {}".format(e))
+
+    return schedule_radio_check_send(_tx)
+
+
 def on_receive(packet=None, interface=None):
     try:
         dec = (packet or {}).get("decoded", {})
@@ -1936,6 +2028,10 @@ def on_receive(packet=None, interface=None):
                     mesh_id=mesh_id, reply_to_id=reply_to_id, is_reaction=is_reaction)
         if is_reaction:
             return   # a tapback is never a query — logged flagged, nothing else
+        if SKIP_BOT_SENDERS and not is_dm and is_bot_name(node_name):
+            # v26 guide rule: answering other bots "wastes it and creates noise".
+            # Logged above like any other traffic, just never answered on-channel.
+            return
         if not is_ai:
             # Bare "ping"/"test" is a radio check — answer deterministically (no LLM,
             # no history). DMs at the bridge always answer; channel checks answer
@@ -1950,9 +2046,19 @@ def on_receive(packet=None, interface=None):
                         sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
                 elif (RADIO_CHECK_CHANNEL and ch in ai_channels
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
-                    schedule_radio_check_send(lambda: _send_and_log(
-                        lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
-                        sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
+                    if CHANNEL_REPLY_DM:
+                        # v26: the signal report only matters to the node that pinged, so
+                        # tapback the channel and DM the ACK. Two independent holds, so the
+                        # pair also jitters apart from each other instead of TXing back-to-back.
+                        channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
+                        schedule_radio_check_send(lambda: _send_and_log(
+                            lambda: interface.sendText(rc, destinationId=sender,
+                                                       wantAck=True, replyId=mesh_id),
+                            sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
+                    else:
+                        schedule_radio_check_send(lambda: _send_and_log(
+                            lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
+                            sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
             return
         query = text[len(PREFIX):].strip()
         if is_dm:
@@ -1965,12 +2071,30 @@ def on_receive(packet=None, interface=None):
         else:
             if ch not in ai_channels:
                 return
-            # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
-            # firmware retransmits if nobody is heard repeating it.
-            send_raw = lambda c, rid=None: _send_and_log(
-                lambda: interface.sendText(c, channelIndex=ch, wantAck=True, replyId=rid),
-                sender, node_name, ch, False, True, c, reply_to_id=rid)
+            if CHANNEL_REPLY_DM:
+                # v26: answer the asker privately. Logged is_dm=True so ack_state_for()
+                # applies DM semantics (a real end-to-end ack from the destination, not a
+                # broadcast implicit-ack) and the dashboard renders these as DM rows.
+                # The work-queue item deliberately KEEPS is_dm=False: a channel-originated
+                # question stays on the leaner MAX_CHUNKS budget ("keep replies concise
+                # and pertinent"), even though the transport is now a DM.
+                send_raw = lambda c, rid=None: _send_and_log(
+                    lambda: interface.sendText(c, destinationId=sender, wantAck=True, replyId=rid),
+                    sender, node_name, ch, True, True, c, reply_to_id=rid)
+            else:
+                # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
+                # firmware retransmits if nobody is heard repeating it.
+                send_raw = lambda c, rid=None: _send_and_log(
+                    lambda: interface.sendText(c, channelIndex=ch, wantAck=True, replyId=rid),
+                    sender, node_name, ch, False, True, c, reply_to_id=rid)
         send = make_quoted_send(send_raw, mesh_id)
+        # v26: exactly one public tapback per accepted channel query. Fired only AFTER
+        # dedup + rate-limit pass, so a retransmit or a throttled sender never draws one.
+        _acked = {"done": False}
+        def ack_channel():
+            if CHANNEL_REPLY_DM and not is_dm and not _acked["done"]:
+                _acked["done"] = True
+                channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
         if not query:
             return
         # DEDUP BEFORE the rate-limit (C1): a radio retransmit must not burn a rate slot or
@@ -1986,7 +2110,10 @@ def on_receive(packet=None, interface=None):
         _nodes = getattr(interface, "nodes", None) or {}
         rc = radio_check_reply(query, packet, len(_nodes), live_online_count(_nodes, time.time()))
         if rc is not None:
-            # the quoted-send wrapper threads it to the ping via replyId
+            # the quoted-send wrapper threads it to the ping via replyId; send_raw is
+            # already DM-scoped under v26, so ack_channel() supplies the public half.
+            # Scheduled separately -- nesting it would apply the hold twice.
+            ack_channel()
             schedule_radio_check_send(lambda: send(rc))
             return
         # "more" is a user-pulled continuation of an already-generated reply — exempting it
@@ -1995,6 +2122,7 @@ def on_receive(packet=None, interface=None):
             log("rate-limited {}".format(sender))
             return
         log("query from {} {} : {}".format(sender, "DM" if is_dm else "ch{}".format(ch), repr(query)))
+        ack_channel()
         # BLOCKING enqueue (B2): never drops. If the queue is momentarily full, hold the radio
         # thread and re-log every 5s so a genuine wedge is distinguishable from brief busyness.
         waited = 0.0
@@ -2201,10 +2329,13 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     load_ai_channels()
+    load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v25 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
-        "on" if NET_BACKUP else "off",
-        link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels), MEM_DB))
+    log("mesh-ai-bridge v29 starting (net_backup={}): {} model={} api={} prefix={} "
+        "channels={} ai={} tapbacks={} db={}".format(
+            "on" if NET_BACKUP else "off",
+            link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
+            sorted(tapback_channels), MEM_DB))
     load_books()
     pub.subscribe(on_receive, "meshtastic.receive")
     pub.subscribe(on_telemetry, "meshtastic.receive.telemetry")   # v7: capture weather telemetry
