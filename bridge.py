@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v24 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v26 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v26 makes the bot a good citizen on shared channels, per Florida Mesh's bot rules
+(areyoumeshingwith.us/docs/general/bots-and-automation): a query heard on a CHANNEL is
+answered by DIRECT MESSAGE to the asker, and the channel receives only a tapback
+threaded to their message ("use tapbacks ... it acknowledges without a second message").
+Radio checks follow the same shape - the signal report is for the pinger alone. Messages
+from nodes advertising themselves as bots are logged but never answered on-channel
+("answers other bots wastes it and creates noise"). DMs are unchanged. Kill switch:
+CHANNEL_REPLY_DM=0 restores v24 broadcast behavior; SKIP_BOT_SENDERS=0 re-enables
+answering other bots.
 
 v24 replaces the v23 startup line ("mesh-ai-bridge v23 starting") and the
 channel-pong guard "RADIO_CHECK_CHANNEL and ch in ALLOWED" with a persisted,
@@ -1865,6 +1875,52 @@ def make_quoted_send(send_raw, quote_id):
         return send_raw(c, rid)
     return send
 
+# ---------------------------------------------------------------------------
+# v26: Florida Mesh bot etiquette
+# https://areyoumeshingwith.us/docs/general/bots-and-automation/
+#   "Reply by direct message, not the channel"
+#   "A bot answering the node that called it does not need to broadcast"
+#   "Use tapbacks where the app supports one. It acknowledges without a second message."
+# A query heard on a CHANNEL is therefore answered privately to the asker, and the
+# channel sees only a tapback threaded to their message. DMs are unchanged.
+# CHANNEL_REPLY_DM=0 restores the v24 behavior (full answer broadcast on-channel).
+# ---------------------------------------------------------------------------
+CHANNEL_REPLY_DM = os.environ.get("CHANNEL_REPLY_DM", "1").lower() in ("1", "true", "yes")
+CHANNEL_ACK_EMOJI = os.environ.get("CHANNEL_ACK_EMOJI", "👍")
+SKIP_BOT_SENDERS = os.environ.get("SKIP_BOT_SENDERS", "1").lower() in ("1", "true", "yes")
+
+
+def is_bot_name(node_name):
+    """True if a node advertises itself as automation. The guide asks operators to
+    "add the word `bot` to your node name", and warns that a bot which "answers other
+    bots wastes it and creates noise" -- so the advertised name is the signal we gate
+    on. Substring, not word-boundary: MeshBot/FL-BOT/weatherbot must all match."""
+    return "bot" in (node_name or "").lower()
+
+
+def channel_ack_tapback(interface, ch, mesh_id, sender, node_name):
+    """Public receipt for a channel query: ONE tapback threaded to the asker's message,
+    standing in for the broadcast answer we no longer send.
+
+    Rides the v22 anti-collision hold on a Timer for two reasons: on_receive is the
+    meshtastic pubsub thread (an inline TX stalls every later packet, including ack
+    correlation), and an instant tapback lands in the same rebroadcast flood that the
+    terse pong was moved out of. Never fatal -- if the tapback fails the DM still goes."""
+    if not mesh_id:
+        return None
+
+    def _tx():
+        try:
+            _send_and_log(
+                lambda: _send_tapback(interface, CHANNEL_ACK_EMOJI, mesh_id, channelIndex=ch),
+                sender, node_name, ch, False, True, CHANNEL_ACK_EMOJI,
+                reply_to_id=mesh_id, is_reaction=1)
+        except Exception as e:
+            log("channel ack tapback failed: {}".format(e))
+
+    return schedule_radio_check_send(_tx)
+
+
 def on_receive(packet=None, interface=None):
     try:
         dec = (packet or {}).get("decoded", {})
@@ -1884,6 +1940,10 @@ def on_receive(packet=None, interface=None):
                     mesh_id=mesh_id, reply_to_id=reply_to_id, is_reaction=is_reaction)
         if is_reaction:
             return   # a tapback is never a query — logged flagged, nothing else
+        if SKIP_BOT_SENDERS and not is_dm and is_bot_name(node_name):
+            # v26 guide rule: answering other bots "wastes it and creates noise".
+            # Logged above like any other traffic, just never answered on-channel.
+            return
         if not is_ai:
             # Bare "ping"/"test" is a radio check — answer deterministically (no LLM,
             # no history). DMs at the bridge always answer; channel checks answer
@@ -1898,9 +1958,19 @@ def on_receive(packet=None, interface=None):
                         sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
                 elif (RADIO_CHECK_CHANNEL and ch in ai_channels
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
-                    schedule_radio_check_send(lambda: _send_and_log(
-                        lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
-                        sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
+                    if CHANNEL_REPLY_DM:
+                        # v26: the signal report only matters to the node that pinged, so
+                        # tapback the channel and DM the ACK. Two independent holds, so the
+                        # pair also jitters apart from each other instead of TXing back-to-back.
+                        channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
+                        schedule_radio_check_send(lambda: _send_and_log(
+                            lambda: interface.sendText(rc, destinationId=sender,
+                                                       wantAck=True, replyId=mesh_id),
+                            sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
+                    else:
+                        schedule_radio_check_send(lambda: _send_and_log(
+                            lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
+                            sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
             return
         query = text[len(PREFIX):].strip()
         if is_dm:
@@ -1913,12 +1983,30 @@ def on_receive(packet=None, interface=None):
         else:
             if ch not in ai_channels:
                 return
-            # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
-            # firmware retransmits if nobody is heard repeating it.
-            send_raw = lambda c, rid=None: _send_and_log(
-                lambda: interface.sendText(c, channelIndex=ch, wantAck=True, replyId=rid),
-                sender, node_name, ch, False, True, c, reply_to_id=rid)
+            if CHANNEL_REPLY_DM:
+                # v26: answer the asker privately. Logged is_dm=True so ack_state_for()
+                # applies DM semantics (a real end-to-end ack from the destination, not a
+                # broadcast implicit-ack) and the dashboard renders these as DM rows.
+                # The work-queue item deliberately KEEPS is_dm=False: a channel-originated
+                # question stays on the leaner MAX_CHUNKS budget ("keep replies concise
+                # and pertinent"), even though the transport is now a DM.
+                send_raw = lambda c, rid=None: _send_and_log(
+                    lambda: interface.sendText(c, destinationId=sender, wantAck=True, replyId=rid),
+                    sender, node_name, ch, True, True, c, reply_to_id=rid)
+            else:
+                # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
+                # firmware retransmits if nobody is heard repeating it.
+                send_raw = lambda c, rid=None: _send_and_log(
+                    lambda: interface.sendText(c, channelIndex=ch, wantAck=True, replyId=rid),
+                    sender, node_name, ch, False, True, c, reply_to_id=rid)
         send = make_quoted_send(send_raw, mesh_id)
+        # v26: exactly one public tapback per accepted channel query. Fired only AFTER
+        # dedup + rate-limit pass, so a retransmit or a throttled sender never draws one.
+        _acked = {"done": False}
+        def ack_channel():
+            if CHANNEL_REPLY_DM and not is_dm and not _acked["done"]:
+                _acked["done"] = True
+                channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
         if not query:
             return
         # DEDUP BEFORE the rate-limit (C1): a radio retransmit must not burn a rate slot or
@@ -1934,7 +2022,10 @@ def on_receive(packet=None, interface=None):
         _nodes = getattr(interface, "nodes", None) or {}
         rc = radio_check_reply(query, packet, len(_nodes), live_online_count(_nodes, time.time()))
         if rc is not None:
-            # the quoted-send wrapper threads it to the ping via replyId
+            # the quoted-send wrapper threads it to the ping via replyId; send_raw is
+            # already DM-scoped under v26, so ack_channel() supplies the public half.
+            # Scheduled separately -- nesting it would apply the hold twice.
+            ack_channel()
             schedule_radio_check_send(lambda: send(rc))
             return
         # "more" is a user-pulled continuation of an already-generated reply — exempting it
@@ -1943,6 +2034,7 @@ def on_receive(packet=None, interface=None):
             log("rate-limited {}".format(sender))
             return
         log("query from {} {} : {}".format(sender, "DM" if is_dm else "ch{}".format(ch), repr(query)))
+        ack_channel()
         # BLOCKING enqueue (B2): never drops. If the queue is momentarily full, hold the radio
         # thread and re-log every 5s so a genuine wedge is distinguishable from brief busyness.
         waited = 0.0
@@ -2150,7 +2242,7 @@ def main():
         return selftest()
     load_ai_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v24 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
+    log("mesh-ai-bridge v26 starting (net_backup={}): {} model={} api={} prefix={} channels={} ai={} db={}".format(
         "on" if NET_BACKUP else "off",
         link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels), MEM_DB))
     load_books()
