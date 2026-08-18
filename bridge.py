@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v27 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v28 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
 
-v27 makes the channel tapback a RUNTIME toggle (persisted `tapbacks` setting,
-GET/POST /api/tapbacks, reported in /api/health and the banner) so it can be turned
-on and off from Meridian's gear menu without a container recreate. The env var
-CHANNEL_ACK_TAPBACK supplies only the default; a stored row wins.
+v28 makes the channel tapback PER-CHANNEL (persisted `tapback_channels` setting,
+GET/POST /api/tapbacks taking {channel, enabled}, reported in /api/health and the
+banner), so the public ack can be on for a community channel and off for a private
+one. v27's single global `tapbacks` boolean is migrated on first load. Env
+TAPBACK_CHANNELS supplies only the default; a stored row wins.
 
 v26 makes the bot a good citizen on shared channels, per Florida Mesh's bot rules
 (areyoumeshingwith.us/docs/general/bots-and-automation): a query heard on a CHANNEL is
@@ -376,37 +377,57 @@ def set_ai_channel(ch, enabled):
     ai_channels = next_set
     return value
 
-# v27: tapbacks are a runtime toggle, not just an env default -- the operator flips
-# them from Meridian's gear menu without a container recreate. Same shape as
-# ai_channels: env supplies the default, a persisted DB row (if present) wins.
-TAPBACKS_DEFAULT = os.environ.get("CHANNEL_ACK_TAPBACK", "1").lower() in ("1", "true", "yes")
-tapbacks_enabled = TAPBACKS_DEFAULT
+# v28: tapbacks are PER-CHANNEL, same shape as ai_channels -- env supplies the
+# default, a persisted DB row wins, and the set is always intersected with ALLOWED.
+# v27 stored a single global boolean under 'tapbacks'; that row is migrated on first
+# load (true -> every allowed channel, false -> none) so an operator's existing
+# choice survives the upgrade instead of silently resetting.
+_tb_env = os.environ.get("TAPBACK_CHANNELS", "")
+TAPBACK_DEFAULT = ({int(c) for c in _tb_env.split(",") if c.strip() != ""} & ALLOWED) if _tb_env else set(ALLOWED)
+tapback_channels = set(TAPBACK_DEFAULT)
 
 
-def load_tapbacks():
-    """Load the persisted tapback toggle, retaining the env default on failure."""
-    global tapbacks_enabled
+def load_tapback_channels():
+    """Load the persisted tapback channels, retaining the env default on failure."""
+    global tapback_channels
     try:
         with db() as c:
-            row = c.execute("SELECT value FROM settings WHERE key='tapbacks'").fetchone()
+            row = c.execute("SELECT value FROM settings WHERE key='tapback_channels'").fetchone()
+            legacy = None
+            if row is None:
+                legacy = c.execute("SELECT value FROM settings WHERE key='tapbacks'").fetchone()
         if row is not None:
             value = json.loads(row[0])
-            if not isinstance(value, bool):
-                raise ValueError("tapbacks setting must be a JSON boolean")
-            tapbacks_enabled = value
+            if not isinstance(value, list) or any(
+                    isinstance(ch, bool) or not isinstance(ch, int) for ch in value):
+                raise ValueError("tapback_channels setting must be a JSON int list")
+            tapback_channels = set(value) & ALLOWED
+        elif legacy is not None:
+            was_on = json.loads(legacy[0])
+            if not isinstance(was_on, bool):
+                raise ValueError("legacy tapbacks setting must be a JSON boolean")
+            tapback_channels = set(ALLOWED) if was_on else set()
+            log("migrated v27 global tapbacks={} to channels {}".format(
+                was_on, sorted(tapback_channels)))
     except Exception as e:
-        log("tapbacks load failed: {}".format(e))
-    return tapbacks_enabled
+        log("tapback_channels load failed: {}".format(e))
+    return sorted(tapback_channels)
 
 
-def set_tapbacks(enabled):
-    """Persist the tapback toggle, then publish it."""
-    global tapbacks_enabled
-    value = bool(enabled)
+def set_tapback_channel(ch, enabled):
+    """Persist one tapback toggle, then atomically publish the replacement set."""
+    global tapback_channels
+    next_set = set(tapback_channels)
+    if enabled:
+        next_set.add(ch)
+    else:
+        next_set.discard(ch)
+    next_set &= ALLOWED
+    value = sorted(next_set)
     with db() as c:
-        c.execute("INSERT INTO settings(key, value) VALUES('tapbacks', ?) "
+        c.execute("INSERT INTO settings(key, value) VALUES('tapback_channels', ?) "
                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
-    tapbacks_enabled = value
+    tapback_channels = next_set
     return value
 
 
@@ -1333,7 +1354,8 @@ class SendHandler(BaseHTTPRequestHandler):
             return self._reply(200, {"ai_channels": sorted(ai_channels),
                                      "allowed_channels": sorted(ALLOWED)})
         if self.path == "/api/tapbacks":
-            return self._reply(200, {"tapbacks": tapbacks_enabled})
+            return self._reply(200, {"tapback_channels": sorted(tapback_channels),
+                                     "allowed_channels": sorted(ALLOWED)})
         if self.path != "/api/health":
             return self._reply(404, {"error": "not found"})
         node, node_info_ok = None, True
@@ -1351,7 +1373,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "qdrant_kept_by_collection": dict(qdrant_kept_by_collection),
                           "ai_channels": sorted(ai_channels),
                           "allowed_channels": sorted(ALLOWED),
-                          "tapbacks": tapbacks_enabled,
+                          "tapback_channels": sorted(tapback_channels),
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -1386,10 +1408,18 @@ class SendHandler(BaseHTTPRequestHandler):
                 return self._reply(400, {"error": "channel not allowed"})
             return self._reply(200, {"ok": True, "ai_channels": set_ai_channel(ch, enabled)})
         if self.path == "/api/tapbacks":
+            ch = data.get("channel")
             enabled = data.get("enabled")
+            if isinstance(ch, bool) or not isinstance(ch, int):
+                return self._reply(400, {"error": "channel must be an integer"})
+            if not 0 <= ch <= 7:
+                return self._reply(400, {"error": "channel out of range"})
             if not isinstance(enabled, bool):
                 return self._reply(400, {"error": "enabled must be a boolean"})
-            return self._reply(200, {"ok": True, "tapbacks": set_tapbacks(enabled)})
+            if enabled and ch not in ALLOWED:
+                return self._reply(400, {"error": "channel not allowed"})
+            return self._reply(200, {"ok": True,
+                                     "tapback_channels": set_tapback_channel(ch, enabled)})
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             return self._reply(400, {"error": "text required"})
@@ -1953,7 +1983,7 @@ def channel_ack_tapback(interface, ch, mesh_id, sender, node_name):
     meshtastic pubsub thread (an inline TX stalls every later packet, including ack
     correlation), and an instant tapback lands in the same rebroadcast flood that the
     terse pong was moved out of. Never fatal -- if the tapback fails the DM still goes."""
-    if not tapbacks_enabled or not mesh_id:
+    if ch not in tapback_channels or not mesh_id:
         return None
 
     def _tx():
@@ -2288,13 +2318,13 @@ def main():
     if "--selftest" in sys.argv:
         return selftest()
     load_ai_channels()
-    load_tapbacks()
+    load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v27 starting (net_backup={}): {} model={} api={} prefix={} "
+    log("mesh-ai-bridge v28 starting (net_backup={}): {} model={} api={} prefix={} "
         "channels={} ai={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
-            "on" if tapbacks_enabled else "off", MEM_DB))
+            sorted(tapback_channels), MEM_DB))
     load_books()
     pub.subscribe(on_receive, "meshtastic.receive")
     pub.subscribe(on_telemetry, "meshtastic.receive.telemetry")   # v7: capture weather telemetry

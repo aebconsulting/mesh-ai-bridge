@@ -52,7 +52,7 @@ class FakeIface(object):
 
 def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
              duplicate=False, rate_ok=True, radio_check=None, nodes=None,
-             tapbacks=True):
+             tapbacks=True, tapback_channels=None):
     """Namespace for on_receive with every collaborator faked and recorded."""
     iface = FakeIface(nodes)
     rec = {"logged": [], "sent_and_logged": [], "queued": [], "tapbacks": []}
@@ -95,7 +95,10 @@ def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
         "log_traffic": log_traffic, "log": lambda m: None,
         "SKIP_BOT_SENDERS": skip_bots, "is_bot_name": is_bot_name,
         "CHANNEL_REPLY_DM": channel_reply_dm,
-        "tapbacks_enabled": tapbacks, "CHANNEL_ACK_EMOJI": u"\U0001F44D",
+        # v28: the gate is a per-channel set. tapback_channels pins it exactly;
+        # the tapbacks bool is the readable shorthand for all-on / all-off.
+        "tapback_channels": (set(tapback_channels) if tapback_channels is not None
+                             else (set(ai_channels) if tapbacks else set())), "CHANNEL_ACK_EMOJI": u"\U0001F44D",
         "radio_check_reply": lambda *a, **k: radio_check,
         "live_online_count": lambda *a, **k: 5,
         "_is_duplicate": lambda pid: duplicate,
