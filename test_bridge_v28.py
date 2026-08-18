@@ -77,17 +77,18 @@ def test_load_rejects_bool_members():
 
 
 # ------------------------------------------------- v27 -> v28 migration
-def test_migrates_legacy_global_true_to_all_allowed():
-    """v27 stored one boolean. An operator who had tapbacks ON must not lose them."""
+def test_legacy_global_true_does_not_enable_any_channel():
+    """v29: a v27 global ON must NOT silently claim every channel. Turning a channel on
+    is always an explicit act, so the migration lands on nothing and says so."""
     _, db, _, ns = _harness(set(), allowed=(0, 1, 2))
     with db() as c:
         c.execute("INSERT INTO settings(key, value) VALUES('tapbacks', ?)", (json.dumps(True),))
     loader, load_ns = _function("load_tapback_channels", ns)
-    assert loader() == [0, 1, 2]
-    assert load_ns["tapback_channels"] == {0, 1, 2}
+    assert loader() == []
+    assert load_ns["tapback_channels"] == set()
 
 
-def test_migrates_legacy_global_false_to_none():
+def test_legacy_global_false_also_lands_on_none():
     _, db, _, ns = _harness({0, 1}, allowed=(0, 1, 2))
     with db() as c:
         c.execute("INSERT INTO settings(key, value) VALUES('tapbacks', ?)", (json.dumps(False),))

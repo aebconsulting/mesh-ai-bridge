@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v28 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v29 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v29 makes channel participation OPT-IN: with AI_CHANNELS / TAPBACK_CHANNELS unset the
+bridge answers and acks on NO channel (it previously defaulted to every allowed one),
+and a failed settings read now fails closed rather than open. DMs are always answered.
 
 v28 makes the channel tapback PER-CHANNEL (persisted `tapback_channels` setting,
 GET/POST /api/tapbacks taking {channel, enabled}, reported in /api/health and the
@@ -157,7 +161,13 @@ MODEL = os.environ.get("LLM_MODEL", "deepseek-r1:8b")
 PREFIX = os.environ.get("TRIGGER_PREFIX", "@ai").lower()
 ALLOWED = {int(c) for c in os.environ.get("ALLOWED_CHANNELS", "0").split(",") if c.strip() != ""}
 _ai_env = os.environ.get("AI_CHANNELS", "").strip()
-AI_DEFAULT = ({int(c) for c in _ai_env.split(",") if c.strip() != ""} & ALLOWED) if _ai_env else set(ALLOWED)
+# v29: channels are OPT-IN. An unset/empty AI_CHANNELS enables NOTHING (it used to mean
+# "every allowed channel"). Two reasons: the mesh's own bot conventions ask automation to
+# start small rather than claim every channel, and load_ai_channels() falls back to this
+# default whenever the settings read fails -- so an empty default makes a DB hiccup fail
+# CLOSED (bot stays quiet) instead of open (bot starts answering four channels, one of
+# them statewide). DMs are unaffected; they are always answered.
+AI_DEFAULT = {int(c) for c in _ai_env.split(",") if c.strip() != ""} & ALLOWED
 ai_channels = set(AI_DEFAULT)
 CHUNK = int(os.environ.get("CHUNK_BYTES", "190"))
 MAX_CHUNKS = int(os.environ.get("MAX_REPLY_CHUNKS", "2"))          # channel replies: shared airtime, stay lean
@@ -382,8 +392,10 @@ def set_ai_channel(ch, enabled):
 # v27 stored a single global boolean under 'tapbacks'; that row is migrated on first
 # load (true -> every allowed channel, false -> none) so an operator's existing
 # choice survives the upgrade instead of silently resetting.
-_tb_env = os.environ.get("TAPBACK_CHANNELS", "")
-TAPBACK_DEFAULT = ({int(c) for c in _tb_env.split(",") if c.strip() != ""} & ALLOWED) if _tb_env else set(ALLOWED)
+_tb_env = os.environ.get("TAPBACK_CHANNELS", "").strip()
+# v29: opt-in for the same reasons as AI_DEFAULT above -- unset enables nothing, and a
+# failed settings read leaves the bridge silent on every channel rather than acking four.
+TAPBACK_DEFAULT = {int(c) for c in _tb_env.split(",") if c.strip() != ""} & ALLOWED
 tapback_channels = set(TAPBACK_DEFAULT)
 
 
@@ -403,12 +415,11 @@ def load_tapback_channels():
                 raise ValueError("tapback_channels setting must be a JSON int list")
             tapback_channels = set(value) & ALLOWED
         elif legacy is not None:
-            was_on = json.loads(legacy[0])
-            if not isinstance(was_on, bool):
-                raise ValueError("legacy tapbacks setting must be a JSON boolean")
-            tapback_channels = set(ALLOWED) if was_on else set()
-            log("migrated v27 global tapbacks={} to channels {}".format(
-                was_on, sorted(tapback_channels)))
+            # v29: v27's single global flag cannot express per-channel intent, and turning a
+            # channel on is never implicit. Migrate to NOTHING and let the operator opt in.
+            tapback_channels = set()
+            log("v27 global tapbacks row found; starting OFF on every channel - "
+                "re-enable per channel in the gear menu")
     except Exception as e:
         log("tapback_channels load failed: {}".format(e))
     return sorted(tapback_channels)
@@ -2320,7 +2331,7 @@ def main():
     load_ai_channels()
     load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v28 starting (net_backup={}): {} model={} api={} prefix={} "
+    log("mesh-ai-bridge v29 starting (net_backup={}): {} model={} api={} prefix={} "
         "channels={} ai={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
