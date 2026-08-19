@@ -133,12 +133,13 @@ def test_all_three_reply_paths_are_held():
     # v30 shape - 1 def + 7 call sites. EVERY reply the radio thread can trigger is held,
     # because on_receive and on_routing both run on the meshtastic pubsub thread and an
     # inline TX there stalls packet processing (incl. ack correlation).
-    #   2x lambda: _send_and_log(  -> bare-ping DM, and the CHANNEL_REPLY_DM=0 v24 broadcast
+    #   3x lambda: _send_and_log(  -> bare-ping DM, the CHANNEL_REPLY_DM=0 v24 broadcast,
+    #                                 and the v31 keyless-node channel answer
     #   1x _rc_dm                  -> bare-ping on a channel: the DM'd ACK (v26)
     #   1x lambda: send(rc)        -> the "@ai ping" query form
     #   2x _tx                     -> the channel tapback, and the v30 PKI fallback re-send
-    assert SRC.count("schedule_radio_check_send(") >= 7
-    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 2
+    assert SRC.count("schedule_radio_check_send(") >= 8
+    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 3
     assert "schedule_radio_check_send(lambda: send(rc))" in SRC
     assert "schedule_radio_check_send(_rc_dm)" in SRC
     assert SRC.count("schedule_radio_check_send(_tx)") == 2

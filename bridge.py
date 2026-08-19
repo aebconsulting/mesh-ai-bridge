@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v30 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v31 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v31 checks the nodedb for the asker's public key BEFORE choosing DM over channel. A
+node we hold no key for cannot receive a DM at all (that is exactly what
+PKI_SEND_FAIL_PUBLIC_KEY reports), so it is answered on the channel immediately
+instead of via a refused send plus the v30 fallback. v30's fallback is retained for
+the races the check cannot see (key evicted between check and send, stale key).
+PREFLIGHT_PKI=0 disables the check.
 
 v30 adds the PKI fallback: a channel question is answered by DM (v26), but the base
 often has no public key for a stranger, and the firmware then REFUSES the send
@@ -1392,6 +1399,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "allowed_channels": sorted(ALLOWED),
                           "tapback_channels": sorted(tapback_channels),
                           "pki_fallbacks": pki_fallbacks,
+                          "preflight_channel": preflight_channel,
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -2037,6 +2045,37 @@ _fallback_pending = {}
 _fallback_lock = threading.Lock()
 
 
+PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "1").lower() in ("1", "true", "yes")
+preflight_channel = 0
+
+
+def can_dm(interface, node_id):
+    """True if the base holds a PKI public key for node_id, i.e. a DM can even be tried.
+
+    PKI_SEND_FAIL_PUBLIC_KEY means precisely that this key is missing, so a node we have
+    no key for is a GUARANTEED refusal -- answering it on the channel directly beats
+    burning a send and waiting for the routing layer to tell us what the nodedb already
+    knows. Measured on the live base: 22 of 261 entries have no key, and every one of
+    them carries the placeholder name "Node !xxxxxxxx" -- the shape of a node whose
+    packets we have heard but whose NodeInfo has never arrived.
+
+    Fails OPEN on any read problem: attempt the DM and let the v30 fallback catch a
+    refusal. A nodedb hiccup must not silently push private answers onto a channel."""
+    if not PREFLIGHT_PKI:
+        return True
+    try:
+        nodes = getattr(interface, "nodes", None)
+        if not nodes:
+            # Empty/absent nodedb is NOT evidence of a missing key -- it is the shape
+            # right after a reconnect. Treating it as keyless would broadcast every
+            # answer to the channel until the db repopulated.
+            return True
+        node = nodes.get(node_id) or {}
+        return bool((node.get("user") or {}).get("publicKey"))
+    except Exception:
+        return True
+
+
 def register_channel_fallback(mesh_id, ch, text, node_id, node_name, reply_to_id):
     """Remember a channel-originated reply that went out as a DM, so a PKI refusal can
     still be answered. Bounded and TTL-pruned: this is a seconds-long window, never a
@@ -2086,6 +2125,7 @@ def channel_fallback(mesh_id, interface, state):
 
 
 def on_receive(packet=None, interface=None):
+    global preflight_channel
     try:
         dec = (packet or {}).get("decoded", {})
         if dec.get("portnum") != "TEXT_MESSAGE_APP":
@@ -2122,7 +2162,17 @@ def on_receive(packet=None, interface=None):
                         sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
                 elif (RADIO_CHECK_CHANNEL and ch in ai_channels
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
-                    if CHANNEL_REPLY_DM:
+                    if CHANNEL_REPLY_DM and not can_dm(interface, sender):
+                        # v31: no key => the DM'd ACK would be refused. Answer on the
+                        # channel (no tapback: the answer IS the acknowledgement).
+                        preflight_channel += 1
+                        log("no public key for {} — radio check answered on ch{}".format(
+                            sender, ch))
+                        schedule_radio_check_send(lambda: _send_and_log(
+                            lambda: interface.sendText(rc, channelIndex=ch, wantAck=True,
+                                                       replyId=mesh_id),
+                            sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
+                    elif CHANNEL_REPLY_DM:
                         # v26: the signal report only matters to the node that pinged, so
                         # tapback the channel and DM the ACK. Two independent holds, so the
                         # pair also jitters apart from each other instead of TXing back-to-back.
@@ -2146,6 +2196,11 @@ def on_receive(packet=None, interface=None):
                             sender, node_name, ch, False, True, rc, reply_to_id=mesh_id))
             return
         query = text[len(PREFIX):].strip()
+        # Defined for BOTH paths: ack_channel() below reads it, and Python evaluates
+        # that read before the `not is_dm` guard can short-circuit -- leaving it unset
+        # on the DM path would NameError into the handler's catch-all and silently
+        # swallow every direct message.
+        dm_ok = True
         if is_dm:
             # Direct message to the AI node: reply privately to the sender. wantAck=True gets
             # firmware-level retransmits (up to 3) if the sender doesn't confirm receipt —
@@ -2156,7 +2211,14 @@ def on_receive(packet=None, interface=None):
         else:
             if ch not in ai_channels:
                 return
-            if CHANNEL_REPLY_DM:
+            # v31: a node with no public key CANNOT receive a DM, so answer on the
+            # channel rather than sending something the firmware will refuse.
+            dm_ok = can_dm(interface, sender)
+            if CHANNEL_REPLY_DM and not dm_ok:
+                preflight_channel += 1
+                log("no public key for {} — answering on ch{} instead of DM".format(
+                    sender, ch))
+            if CHANNEL_REPLY_DM and dm_ok:
                 # v26: answer the asker privately. Logged is_dm=True so ack_state_for()
                 # applies DM semantics (a real end-to-end ack from the destination, not a
                 # broadcast implicit-ack) and the dashboard renders these as DM rows.
@@ -2184,7 +2246,9 @@ def on_receive(packet=None, interface=None):
         # dedup + rate-limit pass, so a retransmit or a throttled sender never draws one.
         _acked = {"done": False}
         def ack_channel():
-            if CHANNEL_REPLY_DM and not is_dm and not _acked["done"]:
+            # v31: no tapback when the answer itself is going to the channel -- that
+            # would be the "second message" the tapback exists to avoid.
+            if CHANNEL_REPLY_DM and dm_ok and not is_dm and not _acked["done"]:
                 _acked["done"] = True
                 channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
         if not query:
@@ -2432,7 +2496,7 @@ def main():
     load_ai_channels()
     load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v30 starting (net_backup={}): {} model={} api={} prefix={} "
+    log("mesh-ai-bridge v31 starting (net_backup={}): {} model={} api={} prefix={} "
         "channels={} ai={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),

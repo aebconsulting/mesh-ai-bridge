@@ -52,7 +52,7 @@ class FakeIface(object):
 
 def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
              duplicate=False, rate_ok=True, radio_check=None, nodes=None,
-             tapbacks=True, tapback_channels=None):
+             tapbacks=True, tapback_channels=None, has_key=True):
     """Namespace for on_receive with every collaborator faked and recorded."""
     iface = FakeIface(nodes)
     rec = {"logged": [], "sent_and_logged": [], "queued": [], "tapbacks": [],
@@ -112,6 +112,9 @@ def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
         "allowed_now": lambda s: rate_ok,
         "work_q": FakeQ(), "_queue": __import__("queue"),
         # v30: records which sends were registered for the PKI channel fallback
+        # v31: can_dm is faked here; the real one is unit-tested in test_bridge_v31
+        "PREFLIGHT_PKI": True, "preflight_channel": 0,
+        "can_dm": lambda i, nid: has_key,
         "register_channel_fallback": lambda mid, ch, text, nid, nname, rid: rec["fallbacks"].append(
             {"mesh_id": mid, "ch": ch, "text": text, "node_id": nid, "reply_to_id": rid}),
     }
