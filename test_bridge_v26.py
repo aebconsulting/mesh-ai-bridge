@@ -55,7 +55,8 @@ def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
              tapbacks=True, tapback_channels=None):
     """Namespace for on_receive with every collaborator faked and recorded."""
     iface = FakeIface(nodes)
-    rec = {"logged": [], "sent_and_logged": [], "queued": [], "tapbacks": []}
+    rec = {"logged": [], "sent_and_logged": [], "queued": [], "tapbacks": [],
+           "fallbacks": []}
 
     def _send_and_log(send_fn, node_id, node_name, ch, is_dm, is_ai, text,
                       reply_to_id=None, is_reaction=None):
@@ -110,6 +111,9 @@ def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
         "make_quoted_send": make_quoted_send,
         "allowed_now": lambda s: rate_ok,
         "work_q": FakeQ(), "_queue": __import__("queue"),
+        # v30: records which sends were registered for the PKI channel fallback
+        "register_channel_fallback": lambda mid, ch, text, nid, nname, rid: rec["fallbacks"].append(
+            {"mesh_id": mid, "ch": ch, "text": text, "node_id": nid, "reply_to_id": rid}),
     }
     ack_fn, _ = _function("channel_ack_tapback", ns)
     ns["channel_ack_tapback"] = ack_fn

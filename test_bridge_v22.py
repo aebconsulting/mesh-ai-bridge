@@ -130,13 +130,18 @@ def test_schedule_uses_configured_delay_when_unspecified():
 # ---- wiring pins ----
 
 def test_all_three_reply_paths_are_held():
-    # v26 shape - 1 def + 5 call sites: bare-ping DM, bare-ping channel (the DM'd ACK),
-    # bare-ping channel under CHANNEL_REPLY_DM=0 (v24 broadcast fallback), "@ai ping"
-    # query form, and the channel tapback. Every reply the radio thread triggers is held.
-    assert SRC.count("schedule_radio_check_send(") >= 6
-    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 3
+    # v30 shape - 1 def + 7 call sites. EVERY reply the radio thread can trigger is held,
+    # because on_receive and on_routing both run on the meshtastic pubsub thread and an
+    # inline TX there stalls packet processing (incl. ack correlation).
+    #   2x lambda: _send_and_log(  -> bare-ping DM, and the CHANNEL_REPLY_DM=0 v24 broadcast
+    #   1x _rc_dm                  -> bare-ping on a channel: the DM'd ACK (v26)
+    #   1x lambda: send(rc)        -> the "@ai ping" query form
+    #   2x _tx                     -> the channel tapback, and the v30 PKI fallback re-send
+    assert SRC.count("schedule_radio_check_send(") >= 7
+    assert SRC.count("schedule_radio_check_send(lambda: _send_and_log(") == 2
     assert "schedule_radio_check_send(lambda: send(rc))" in SRC
-    assert "return schedule_radio_check_send(_tx)" in SRC
+    assert "schedule_radio_check_send(_rc_dm)" in SRC
+    assert SRC.count("schedule_radio_check_send(_tx)") == 2
 
 
 def test_env_knob_defaults_pinned():

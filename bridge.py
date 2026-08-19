@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v29 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v30 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v30 adds the PKI fallback: a channel question is answered by DM (v26), but the base
+often has no public key for a stranger, and the firmware then REFUSES the send
+outright -- 3 of 16 DM replies (19%) in v26's first day, every one a stranger who
+heard nothing back. on_routing now re-sends such a reply on its originating channel,
+once. FALLBACK_ON_PKI=0 restores v29 (silence).
 
 v29 makes channel participation OPT-IN: with AI_CHANNELS / TAPBACK_CHANNELS unset the
 bridge answers and acks on NO channel (it previously defaulted to every allowed one),
@@ -1385,6 +1391,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "ai_channels": sorted(ai_channels),
                           "allowed_channels": sorted(ALLOWED),
                           "tapback_channels": sorted(tapback_channels),
+                          "pki_fallbacks": pki_fallbacks,
                           "last_ack_ts": last_ack_ts or None,
                           "mm_online": _mm_online_cache["count"],
                           "mm_online_ts": _mm_online_cache["ts"] or None})
@@ -2009,6 +2016,75 @@ def channel_ack_tapback(interface, ch, mesh_id, sender, node_name):
     return schedule_radio_check_send(_tx)
 
 
+# ---------------------------------------------------------------------------
+# v30: PKI fallback. A channel question is answered by DM (v26), but Meshtastic
+# encrypts DMs with the recipient's public key and a channel text does not carry
+# one -- so a stranger the base has no key for gets a LOCAL refusal
+# (PKI_SEND_FAIL_PUBLIC_KEY): nothing is transmitted and the asker hears nothing.
+# Measured 3 of 16 DM replies (19%) in the first day of v26, all strangers.
+#
+# A pre-flight publicKey check does NOT solve this: all three of those nodes have
+# keys in the nodedb NOW: their NodeInfo simply arrived after the send. So react to
+# the real outcome instead of predicting it -- on a PKI refusal, re-send the reply
+# on the channel the question came from. Still rule-compliant: the DM was attempted
+# and was impossible.
+# ---------------------------------------------------------------------------
+FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "1").lower() in ("1", "true", "yes")
+FALLBACK_TTL_S = float(os.environ.get("FALLBACK_TTL_S", "300"))   # matches the ack recency fence
+FALLBACK_MAX = int(os.environ.get("FALLBACK_MAX", "256"))
+pki_fallbacks = 0
+_fallback_pending = {}
+_fallback_lock = threading.Lock()
+
+
+def register_channel_fallback(mesh_id, ch, text, node_id, node_name, reply_to_id):
+    """Remember a channel-originated reply that went out as a DM, so a PKI refusal can
+    still be answered. Bounded and TTL-pruned: this is a seconds-long window, never a
+    queue. Called from the worker and timer threads, read from the radio thread."""
+    if not FALLBACK_ON_PKI or not mesh_id:
+        return
+    now = time.time()
+    with _fallback_lock:
+        for key in [k for k, v in _fallback_pending.items() if now - v["ts"] > FALLBACK_TTL_S]:
+            del _fallback_pending[key]
+        if len(_fallback_pending) >= FALLBACK_MAX:
+            del _fallback_pending[min(_fallback_pending, key=lambda k: _fallback_pending[k]["ts"])]
+        _fallback_pending[mesh_id] = {"ch": ch, "text": text, "node_id": node_id,
+                                      "node_name": node_name, "reply_to_id": reply_to_id,
+                                      "ts": now}
+
+
+def channel_fallback(mesh_id, interface, state):
+    """Re-send a PKI-refused reply on its originating channel. POPS the entry, so a
+    given send falls back at most once no matter how many ROUTING packets arrive.
+    Held on the v22 timer: on_routing is the radio pubsub thread and must not TX inline."""
+    global pki_fallbacks
+    with _fallback_lock:
+        item = _fallback_pending.pop(mesh_id, None)
+    if item is None:
+        return
+    ch = item["ch"]
+    if ch not in ai_channels:
+        log("PKI fallback skipped: ch{} is no longer answering".format(ch))
+        return
+
+    def _tx():
+        global pki_fallbacks
+        try:
+            _send_and_log(
+                lambda: interface.sendText(item["text"], channelIndex=ch, wantAck=True,
+                                           replyId=item["reply_to_id"]),
+                item["node_id"], item["node_name"], ch, False, True, item["text"],
+                reply_to_id=item["reply_to_id"])
+            pki_fallbacks += 1
+        except Exception as e:
+            log("PKI fallback send failed: {}".format(e))
+
+    log("PKI fallback ({}): {} is un-DM-able, answering on ch{}".format(
+        state, item["node_name"], ch))
+    schedule_radio_check_send(_tx)
+
+
 def on_receive(packet=None, interface=None):
     try:
         dec = (packet or {}).get("decoded", {})
@@ -2051,10 +2127,19 @@ def on_receive(packet=None, interface=None):
                         # tapback the channel and DM the ACK. Two independent holds, so the
                         # pair also jitters apart from each other instead of TXing back-to-back.
                         channel_ack_tapback(interface, ch, mesh_id, sender, node_name)
-                        schedule_radio_check_send(lambda: _send_and_log(
-                            lambda: interface.sendText(rc, destinationId=sender,
-                                                       wantAck=True, replyId=mesh_id),
-                            sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
+
+                        def _rc_dm(_rc=rc, _mid=mesh_id):
+                            pkt = _send_and_log(
+                                lambda: interface.sendText(_rc, destinationId=sender,
+                                                           wantAck=True, replyId=_mid),
+                                sender, node_name, ch, True, True, _rc, reply_to_id=_mid)
+                            # v30: a radio check is the common case for an unknown node,
+                            # so this is exactly the path that was going silent.
+                            register_channel_fallback(getattr(pkt, "id", 0) or None, ch,
+                                                      _rc, sender, node_name, _mid)
+                            return pkt
+
+                        schedule_radio_check_send(_rc_dm)
                     else:
                         schedule_radio_check_send(lambda: _send_and_log(
                             lambda: interface.sendText(rc, channelIndex=ch, wantAck=True, replyId=mesh_id),
@@ -2078,9 +2163,16 @@ def on_receive(packet=None, interface=None):
                 # The work-queue item deliberately KEEPS is_dm=False: a channel-originated
                 # question stays on the leaner MAX_CHUNKS budget ("keep replies concise
                 # and pertinent"), even though the transport is now a DM.
-                send_raw = lambda c, rid=None: _send_and_log(
-                    lambda: interface.sendText(c, destinationId=sender, wantAck=True, replyId=rid),
-                    sender, node_name, ch, True, True, c, reply_to_id=rid)
+                def send_raw(c, rid=None):
+                    pkt = _send_and_log(
+                        lambda: interface.sendText(c, destinationId=sender, wantAck=True, replyId=rid),
+                        sender, node_name, ch, True, True, c, reply_to_id=rid)
+                    # v30: if the firmware refuses this for a missing key, on_routing
+                    # re-sends it on ch. Each chunk registers independently, so a
+                    # multi-chunk answer falls back only for the chunks that failed.
+                    register_channel_fallback(getattr(pkt, "id", 0) or None, ch,
+                                              c, sender, node_name, rid)
+                    return pkt
             else:
                 # Broadcast wantAck uses the implicit-ack (a neighbor rebroadcasting counts);
                 # firmware retransmits if nobody is heard repeating it.
@@ -2202,8 +2294,15 @@ def node_display(interface, node_id):
 def on_routing(packet=None, interface=None):
     """5a: correlate ROUTING_APP ACK/NAK packets to an outstanding outbound send by
     exact requestId, recency-fenced to 300s. Fully isolated co-subscriber to
-    meshtastic.receive — a failure here must never touch text handling. ACKs are
-    unauthenticated RF: state is display-only and drives NO automation."""
+    meshtastic.receive — a failure here must never touch text handling.
+
+    ACKs are unauthenticated RF. As of v30 this is no longer purely display-only: a
+    PKI refusal triggers channel_fallback(). The blast radius is deliberately tiny --
+    a forged ROUTING packet can only cause ONE re-send, of text WE already composed and
+    already attempted, on the channel it came from, once per packet id (the entry is
+    popped), within a 300s window, and only for ids we ourselves registered. An attacker
+    cannot inject text, only downgrade one DM into the broadcast v24 would have sent
+    anyway. Nothing else here drives automation."""
     global acks_seen, acks_matched, ack_orphans, ack_db_errors, last_ack_ts, _ack_confirmed
     try:
         dec = (packet or {}).get("decoded", {}) or {}
@@ -2245,6 +2344,8 @@ def on_routing(packet=None, interface=None):
                 return  # not an upgrade — keep the stronger existing state
             c.execute("UPDATE msg_log SET ack_state=? WHERE id=?", (state, row_id))
             acks_matched += 1
+            if state.startswith("failed:PKI"):
+                channel_fallback(req, interface, state)
             if not _ack_confirmed:
                 _ack_confirmed = True
                 log("ACK TRACKING CONFIRMED — first ROUTING ack matched msg_log row {} -> {}".format(row_id, state))
@@ -2331,7 +2432,7 @@ def main():
     load_ai_channels()
     load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v29 starting (net_backup={}): {} model={} api={} prefix={} "
+    log("mesh-ai-bridge v30 starting (net_backup={}): {} model={} api={} prefix={} "
         "channels={} ai={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
