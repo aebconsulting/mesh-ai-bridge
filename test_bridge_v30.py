@@ -191,4 +191,5 @@ def test_fallback_send_is_not_itself_registered():
 
 
 def test_kill_switch_pinned():
-    assert 'FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "1")' in SRC
+    # v32: opt-IN now - a channel response must never be the default
+    assert 'FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "0")' in SRC

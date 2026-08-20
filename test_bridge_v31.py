@@ -142,4 +142,17 @@ def test_v30_fallback_is_retained_for_races():
 
 
 def test_kill_switch_pinned():
-    assert 'PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "1")' in SRC
+    # v32: opt-IN now - a keyless asker gets silence, not a channel broadcast
+    assert 'PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "0")' in SRC
+
+
+def test_no_channel_response_is_the_DEFAULT_POSTURE():
+    """Operator rule after the 2026-08-19 ban: no channel responses, DM only.
+
+    Both paths that can put a reply on a channel must be opt-IN. This is not style:
+    those paths broadcast 10 responder-status ACKs on MediumFast, which a third-party
+    gateway carried to the statewide broker even though our own uplink was off and our
+    mqtt-proxy had been dead 45 hours. Treat MediumFast as statewide.
+    """
+    assert 'PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "0")' in SRC
+    assert 'FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "0")' in SRC

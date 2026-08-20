@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v31 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v32 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v32: NO CHANNEL RESPONSES, DM ONLY. Both paths that could put a reply on a channel
+(v30's PKI fallback, v31's pre-flight) now DEFAULT OFF. A node we cannot DM gets
+silence. Rationale is measured, not theoretical: on 2026-08-19 those paths broadcast
+10 responder-status ACKs on MediumFast; our uplink was off and our mqtt-proxy had been
+dead 45 hours, yet all 10 still reached the statewide broker via a third-party gateway
+and cost the broker account. Treat MediumFast as a statewide channel.
 
 v31 checks the nodedb for the asker's public key BEFORE choosing DM over channel. A
 node we hold no key for cannot receive a DM at all (that is exactly what
@@ -2037,7 +2044,12 @@ def channel_ack_tapback(interface, ch, mesh_id, sender, node_name):
 # on the channel the question came from. Still rule-compliant: the DM was attempted
 # and was impossible.
 # ---------------------------------------------------------------------------
-FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "1").lower() in ("1", "true", "yes")
+# v32: DEFAULT OFF. On 2026-08-19 these two paths put 10 responder-status ACKs on
+# MediumFast over ~6h. Our own MQTT uplink was off and our mqtt-proxy had been dead 45
+# hours, yet all 10 reached the statewide broker anyway -- a THIRD-PARTY gateway uplinks
+# MediumFast, so anything broadcast there is statewide and attributed to us. It cost the
+# broker account. Operator rule now: NO channel responses, DM only. Opt-in, never default.
+FALLBACK_ON_PKI = os.environ.get("FALLBACK_ON_PKI", "0").lower() in ("1", "true", "yes")
 FALLBACK_TTL_S = float(os.environ.get("FALLBACK_TTL_S", "300"))   # matches the ack recency fence
 FALLBACK_MAX = int(os.environ.get("FALLBACK_MAX", "256"))
 pki_fallbacks = 0
@@ -2045,7 +2057,10 @@ _fallback_pending = {}
 _fallback_lock = threading.Lock()
 
 
-PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "1").lower() in ("1", "true", "yes")
+# v32: DEFAULT OFF for the same reason as FALLBACK_ON_PKI. With this off a keyless
+# asker gets SILENCE, which is the correct outcome: the reply cannot be delivered
+# privately, and putting it on a shared channel is what got us banned.
+PREFLIGHT_PKI = os.environ.get("PREFLIGHT_PKI", "0").lower() in ("1", "true", "yes")
 preflight_channel = 0
 
 
@@ -2496,7 +2511,7 @@ def main():
     load_ai_channels()
     load_tapback_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v31 starting (net_backup={}): {} model={} api={} prefix={} "
+    log("mesh-ai-bridge v32 starting (net_backup={}): {} model={} api={} prefix={} "
         "channels={} ai={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
