@@ -129,9 +129,13 @@ def test_endpoint_body_must_be_object_and_get_is_public():
     assert replies[-1] == (200, {"ai_channels": [0], "allowed_channels": [0]})
 
 
-def test_channel_gates_are_ai_channels_only_and_dm_paths_remain_ungated():
-    assert "RADIO_CHECK_CHANNEL and ch in ai_channels" in SRC
+def test_channel_gates_are_per_service_and_dm_paths_remain_ungated():
+    # v33 split the single gate in two: @ai answers follow ai_channels, ping/test
+    # follows radio_check_channels. Enabling one must not enable the other.
+    assert "RADIO_CHECK_CHANNEL and ch in radio_check_channels" in SRC
     assert "if ch not in ai_channels:" in SRC
+    assert "if not is_dm and ch not in radio_check_channels:" in SRC   # "@ai ping"
+    assert "ch in ai_channels" not in SRC.replace("if ch not in ai_channels:", ""),         "no remaining path may gate a radio check on the @ai set"
     on_receive = ast.get_source_segment(SRC, next(
         n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "on_receive"))
     assert "if is_dm:" in on_receive
@@ -139,8 +143,8 @@ def test_channel_gates_are_ai_channels_only_and_dm_paths_remain_ungated():
     assert "ch not in ALLOWED" not in on_receive
 
 
-def test_health_and_banner_expose_v32_state():
+def test_health_and_banner_expose_v33_state():
     assert '"ai_channels": sorted(ai_channels)' in SRC
     assert '"allowed_channels": sorted(ALLOWED)' in SRC
-    assert 'mesh-ai-bridge v32 starting' in SRC
-    assert "channels={} ai={} tapbacks={} db={}" in SRC   # v27 extended the banner
+    assert 'mesh-ai-bridge v33 starting' in SRC
+    assert "channels={} ai={} ping={} tapbacks={} db={}" in SRC   # v27 extended the banner

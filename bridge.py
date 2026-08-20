@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""mesh-ai-bridge v32 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+"""mesh-ai-bridge v33 - Meshtastic (serial or TCP) -> local LLM, with persistent memory.
+
+v33 separates the ping/test AUTO-RESPONDER from the @ai bot: `radio_check_channels` is
+its own persisted, API-controlled set (GET/POST /api/radio_checks). They are different
+services -- @ai answers a person who asked; a radio check is unattended automation
+announcing responder status, the traffic class the mesh rules single out and the thing
+that cost the broker account. One switch meant enabling @ai also enabled status
+broadcasts. "@ai ping" obeys the radio-check set too, so it is not a back door.
 
 v32: NO CHANNEL RESPONSES, DM ONLY. Both paths that could put a reply on a channel
 (v30's PKI fallback, v31's pre-flight) now DEFAULT OFF. A node we cannot DM gets
@@ -374,6 +381,53 @@ def db():
     _add_cols(c, "msg_log", [("reply_to_id", "INTEGER"), ("is_reaction", "INTEGER")])
     c.execute("CREATE INDEX IF NOT EXISTS idx_msg_log_reply_to ON msg_log(reply_to_id)")
     return c
+
+# v33: the ping/test auto-responder is a SEPARATE service from the @ai bot and gets its
+# own per-channel set. They differ in kind -- @ai is a conversational assistant answering
+# a person who asked, while a radio check is unattended automation announcing responder
+# status, which is exactly the traffic class the mesh's rules single out. Sharing one
+# switch meant enabling @ai on a channel silently enabled status broadcasts there too.
+# Opt-in (default empty) for the same reason as AI_DEFAULT: this is the traffic that
+# cost the broker account on 2026-08-19.
+_rc_env = os.environ.get("RADIO_CHECK_CHANNELS", "").strip()
+RADIO_CHECK_DEFAULT = {int(c) for c in _rc_env.split(",") if c.strip() != ""} & ALLOWED
+radio_check_channels = set(RADIO_CHECK_DEFAULT)
+
+
+def load_radio_check_channels():
+    """Load the persisted radio-check channels, retaining the env default on failure."""
+    global radio_check_channels
+    try:
+        with db() as c:
+            row = c.execute(
+                "SELECT value FROM settings WHERE key='radio_check_channels'").fetchone()
+        if row is not None:
+            value = json.loads(row[0])
+            if not isinstance(value, list) or any(
+                    isinstance(ch, bool) or not isinstance(ch, int) for ch in value):
+                raise ValueError("radio_check_channels setting must be a JSON int list")
+            radio_check_channels = set(value) & ALLOWED
+    except Exception as e:
+        log("radio_check_channels load failed: {}".format(e))
+    return sorted(radio_check_channels)
+
+
+def set_radio_check_channel(ch, enabled):
+    """Persist one radio-check toggle, then atomically publish the replacement set."""
+    global radio_check_channels
+    next_set = set(radio_check_channels)
+    if enabled:
+        next_set.add(ch)
+    else:
+        next_set.discard(ch)
+    next_set &= ALLOWED
+    value = sorted(next_set)
+    with db() as c:
+        c.execute("INSERT INTO settings(key, value) VALUES('radio_check_channels', ?) "
+                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(value),))
+    radio_check_channels = next_set
+    return value
+
 
 def load_ai_channels():
     """Load the persisted bot-TX channels, retaining the env default on failure."""
@@ -1387,6 +1441,9 @@ class SendHandler(BaseHTTPRequestHandler):
         if self.path == "/api/tapbacks":
             return self._reply(200, {"tapback_channels": sorted(tapback_channels),
                                      "allowed_channels": sorted(ALLOWED)})
+        if self.path == "/api/radio_checks":
+            return self._reply(200, {"radio_check_channels": sorted(radio_check_channels),
+                                     "allowed_channels": sorted(ALLOWED)})
         if self.path != "/api/health":
             return self._reply(404, {"error": "not found"})
         node, node_info_ok = None, True
@@ -1405,6 +1462,7 @@ class SendHandler(BaseHTTPRequestHandler):
                           "ai_channels": sorted(ai_channels),
                           "allowed_channels": sorted(ALLOWED),
                           "tapback_channels": sorted(tapback_channels),
+                          "radio_check_channels": sorted(radio_check_channels),
                           "pki_fallbacks": pki_fallbacks,
                           "preflight_channel": preflight_channel,
                           "last_ack_ts": last_ack_ts or None,
@@ -1414,7 +1472,8 @@ class SendHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/api/traceroute":
             return self._traceroute()
-        if self.path not in ("/api/send", "/api/ai_channels", "/api/tapbacks"):
+        if self.path not in ("/api/send", "/api/ai_channels", "/api/tapbacks",
+                             "/api/radio_checks"):
             return self._reply(404, {"error": "not found"})
         if not SEND_TOKEN or not hmac.compare_digest(self.headers.get("X-Send-Token") or "", SEND_TOKEN):
             return self._reply(401, {"error": "unauthorized"})
@@ -1453,6 +1512,19 @@ class SendHandler(BaseHTTPRequestHandler):
                 return self._reply(400, {"error": "channel not allowed"})
             return self._reply(200, {"ok": True,
                                      "tapback_channels": set_tapback_channel(ch, enabled)})
+        if self.path == "/api/radio_checks":
+            ch = data.get("channel")
+            enabled = data.get("enabled")
+            if isinstance(ch, bool) or not isinstance(ch, int):
+                return self._reply(400, {"error": "channel must be an integer"})
+            if not 0 <= ch <= 7:
+                return self._reply(400, {"error": "channel out of range"})
+            if not isinstance(enabled, bool):
+                return self._reply(400, {"error": "enabled must be a boolean"})
+            if enabled and ch not in ALLOWED:
+                return self._reply(400, {"error": "channel not allowed"})
+            return self._reply(200, {"ok": True,
+                                     "radio_check_channels": set_radio_check_channel(ch, enabled)})
         text = data.get("text")
         if not isinstance(text, str) or not text.strip():
             return self._reply(400, {"error": "text required"})
@@ -2175,7 +2247,7 @@ def on_receive(packet=None, interface=None):
                     schedule_radio_check_send(lambda: _send_and_log(
                         lambda: interface.sendText(rc, destinationId=sender, wantAck=True, replyId=mesh_id),
                         sender, node_name, ch, True, True, rc, reply_to_id=mesh_id))
-                elif (RADIO_CHECK_CHANNEL and ch in ai_channels
+                elif (RADIO_CHECK_CHANNEL and ch in radio_check_channels
                         and radio_check_allowed(sender, time.time(), _rc_last, RADIO_CHECK_COOLDOWN_S)):
                     if CHANNEL_REPLY_DM and not can_dm(interface, sender):
                         # v31: no key => the DM'd ACK would be refused. Answer on the
@@ -2281,6 +2353,11 @@ def on_receive(packet=None, interface=None):
         _nodes = getattr(interface, "nodes", None) or {}
         rc = radio_check_reply(query, packet, len(_nodes), live_online_count(_nodes, time.time()))
         if rc is not None:
+            # v33: a radio check is a radio check however it was phrased. On a channel it
+            # obeys the radio-check set, not the @ai set -- otherwise "@ai ping" would be
+            # a back door around a disabled responder.
+            if not is_dm and ch not in radio_check_channels:
+                return
             # the quoted-send wrapper threads it to the ping via replyId; send_raw is
             # already DM-scoped under v26, so ack_channel() supplies the public half.
             # Scheduled separately -- nesting it would apply the hold twice.
@@ -2510,12 +2587,13 @@ def main():
         return selftest()
     load_ai_channels()
     load_tapback_channels()
+    load_radio_check_channels()
     link = "tcp={}:{}".format(TCP_HOST, TCP_PORT) if TCP_HOST else "serial={}".format(SERIAL)
-    log("mesh-ai-bridge v32 starting (net_backup={}): {} model={} api={} prefix={} "
-        "channels={} ai={} tapbacks={} db={}".format(
+    log("mesh-ai-bridge v33 starting (net_backup={}): {} model={} api={} prefix={} "
+        "channels={} ai={} ping={} tapbacks={} db={}".format(
             "on" if NET_BACKUP else "off",
             link, MODEL, LLM_API, repr(PREFIX), sorted(ALLOWED), sorted(ai_channels),
-            sorted(tapback_channels), MEM_DB))
+            sorted(radio_check_channels), sorted(tapback_channels), MEM_DB))
     load_books()
     pub.subscribe(on_receive, "meshtastic.receive")
     pub.subscribe(on_telemetry, "meshtastic.receive.telemetry")   # v7: capture weather telemetry

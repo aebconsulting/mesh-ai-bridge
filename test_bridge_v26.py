@@ -52,7 +52,8 @@ class FakeIface(object):
 
 def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
              duplicate=False, rate_ok=True, radio_check=None, nodes=None,
-             tapbacks=True, tapback_channels=None, has_key=True):
+             tapbacks=True, tapback_channels=None, has_key=True,
+             radio_check_channels=None):
     """Namespace for on_receive with every collaborator faked and recorded."""
     iface = FakeIface(nodes)
     rec = {"logged": [], "sent_and_logged": [], "queued": [], "tapbacks": [],
@@ -108,6 +109,10 @@ def build_ns(channel_reply_dm=True, skip_bots=True, ai_channels=(0,),
         "RADIO_CHECK_CHANNEL": True, "RADIO_CHECK_COOLDOWN_S": 120,
         "radio_check_allowed": lambda *a, **k: True, "_rc_last": {},
         "ai_channels": set(ai_channels),
+        # v33: ping/test has its own set; defaults to the @ai set so pre-v33 cases read
+        # unchanged, and pass radio_check_channels=() to prove the two are independent.
+        "radio_check_channels": (set(radio_check_channels)
+                                 if radio_check_channels is not None else set(ai_channels)),
         "make_quoted_send": make_quoted_send,
         "allowed_now": lambda s: rate_ok,
         "work_q": FakeQ(), "_queue": __import__("queue"),
